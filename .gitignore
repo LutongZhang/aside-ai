@@ -1,0 +1,19 @@
+node_modules/
+dist/
+dist-desktop/
+release/
+.aside-dev-data/
+.aside-codex-test/
+*.log
+dependency-audit.json
+.aside-live-test/
+.aside-test-*/
+.aside-test-workspace/
+.electron-cache/
+.icon-deps/
+desktop/Aside.iconset/
+*.tsbuildinfo
+.DS_Store
+
+# AI 工作过程产生的杂项文件
+/ai-artifacts/

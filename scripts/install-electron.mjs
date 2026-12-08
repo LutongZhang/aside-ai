@@ -1,0 +1,23 @@
+import { spawn } from 'node:child_process';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { resolve } from 'node:path';
+const version = JSON.parse(await readFile('node_modules/electron/package.json', 'utf8')).version;
+const name = `electron-v${version}-darwin-arm64.zip`;
+const directory = resolve('.electron-cache');
+await mkdir(directory, { recursive: true });
+const archive = resolve(directory, name);
+const run = (command, args) => new Promise((resolve, reject) => {
+  const child = spawn(command, args, { stdio: 'inherit' });
+  child.on('error', reject);
+  child.on('exit', code => code === 0 ? resolve() : reject(new Error(`${command} exited ${code}`)));
+});
+await run('curl', ['--fail', '--location', '--retry', '2', '--max-time', '240', `https://cdn.npmmirror.com/binaries/electron/${version}/${name}`, '--output', archive]);
+const checksums = JSON.parse(await readFile('node_modules/electron/checksums.json', 'utf8'));
+const expected = checksums[name];
+const digest = createHash('sha256').update(await readFile(archive)).digest('hex');
+if (!expected || digest !== expected) throw new Error('Electron archive checksum mismatch');
+console.log('Verified Electron SHA256', digest);
+await run('/usr/bin/ditto', ['-x', '-k', archive, resolve('node_modules/electron/dist')]);
+await writeFile('node_modules/electron/path.txt', 'Electron.app/Contents/MacOS/Electron');
+console.log('Electron runtime installed');

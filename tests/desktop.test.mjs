@@ -1,0 +1,440 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createRequire } from 'node:module';
+import { chmod, mkdir, mkdtemp, readFile, rm, symlink } from 'node:fs/promises';
+import { resolve, join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { once } from 'node:events';
+import { setTimeout as delay } from 'node:timers/promises';
+const require = createRequire(import.meta.url);
+const { Store } = require('../dist-desktop/desktop/store.cjs');
+const { Service } = require('../dist-desktop/desktop/service.cjs');
+const { CodexRPC } = require('../dist-desktop/desktop/rpc.cjs');
+const { commentInput, parentSnapshot, readOnlyOverrides } = require('../dist-desktop/desktop/context.cjs');
+const fixture = resolve('tests/fake-codex.mjs');
+await chmod(fixture, 0o700);
+
+async function withService(fn) {
+  const path = await mkdtemp(join(tmpdir(), 'aside-test-'));
+  const oldLog = process.env.FAKE_RPC_LOG;
+  process.env.FAKE_RPC_LOG = join(path, 'rpc.jsonl');
+  const store = new Store(path); await store.load();
+  const service = new Service(store);
+  try {
+    await service.connect(fixture);
+    const workspace = await service.addWorkspace(process.cwd());
+    await fn({ service, store, path, workspace });
+  } finally {
+    await service.close(); await rm(path, { recursive: true, force: true });
+    if (oldLog) process.env.FAKE_RPC_LOG = oldLog; else delete process.env.FAKE_RPC_LOG;
+  }
+}
+async function finish(service, conversation, text = 'hello', mode = 'read', extra = {}) {
+  await service.send({ id: conversation.id, text, mode, ...extra });
+  while (conversation.activeTurn) await once(service, 'event');
+  assert.equal(conversation.error, undefined);
+}
+async function waitFor(predicate) {
+  const deadline = Date.now() + 2500;
+  while (!(await predicate())) {
+    assert.ok(Date.now() < deadline, 'bounded wait expired');
+    await delay(5);
+  }
+}
+async function savedState(store, path) {
+  await store.save(); await store.flush();
+  return JSON.parse(await readFile(join(path, 'state.json'), 'utf8'));
+}
+
+test('RPC streaming, persistent independent comment threads, parent delta sync, and immutable versions', async () => withService(async ({ service, store, path, workspace }) => {
+  const main = await service.createConversation(workspace.id);
+  await finish(service, main);
+  assert.equal(main.messages.at(-1).text, 'First paragraph.\n\nSecond paragraph.');
+  assert.equal(main.tools[0].output, '/tmp/test\n');
+  const original = main.messages.at(-1);
+  const comment = await service.createComment({ parentId: main.id, answerId: original.id, quote: 'First paragraph.', anchors: [{ blockId: `${original.id}:0`, start: 0, end: 16 }] });
+  await finish(service, comment, 'Explain this');
+  assert.notEqual(main.threadId, comment.threadId);
+  assert.deepEqual(comment.syncedTurnIds, parentSnapshot(main).turnIds);
+  await finish(service, main, 'Updated main conclusion');
+  const context = JSON.parse(commentInput(main, comment, 'Follow up').text);
+  assert.equal(context.mainHistoryDelta.length, 1);
+  assert.equal(context.immutableReference.fullAnswer, original.text);
+  assert.equal(context.task, 'Follow up');
+  await finish(service, comment, 'Follow up');
+  assert.equal(JSON.parse(commentInput(main, comment, 'Again').text).mainHistoryDelta.length, 0);
+  await finish(service, main, 'Regenerate', 'read', { regenerate: original.id });
+  assert.equal(main.messages.at(-1).replaces, original.id);
+  assert.equal(main.messages.at(-1).version, 2);
+  assert.equal(comment.answerVersion, 1);
+  assert.equal(comment.quote, 'First paragraph.');
+  await store.save();
+  const recovered = new Store(path); await recovered.load();
+  assert.equal(recovered.state.conversations.find(item => item.id === comment.id).threadId, comment.threadId);
+  const log = (await readFile(join(path, 'rpc.jsonl'), 'utf8')).trim().split('\n').map(JSON.parse);
+  const requests = log.filter(item => item.method === 'turn/start' && item.params.threadId === comment.threadId);
+  assert.equal(JSON.parse(requests[0].params.input[0].text).mainHistoryDelta.length, 1);
+  assert.equal(JSON.parse(requests[1].params.input[0].text).mainHistoryDelta.length, 1);
+  assert.equal(requests[0].params.sandboxPolicy.type, 'readOnly');
+  assert.ok(log.some(item => item.method === 'thread/start' && item.params.config?.['mcp_servers."external".enabled'] === false));
+}));
+
+test('snapshot excludes live parent turn; workspace write lock and interrupt release correctly', async () => withService(async ({ service, workspace }) => {
+  const first = await service.createConversation(workspace.id);
+  const second = await service.createConversation(workspace.id);
+  await finish(service, first);
+  const expected = parentSnapshot(first).turnIds;
+  await service.send({ id: first.id, text: 'WAIT', mode: 'write' });
+  assert.deepEqual(parentSnapshot(first).turnIds, expected);
+  await assert.rejects(service.send({ id: second.id, text: 'modify', mode: 'write' }), /已有修改任务/);
+  await service.interrupt(first.id);
+  while (first.activeTurn) await once(service, 'event');
+  await finish(service, second, 'now allowed', 'write');
+}));
+
+test('read-only approval is refused; execution approval is routed to the owning thread', async () => withService(async ({ service, workspace, path }) => {
+  const main = await service.createConversation(workspace.id);
+  await service.send({ id: main.id, text: 'APPROVAL', mode: 'read' });
+  // Wait until the transport has responded to the server request.
+  for (let index = 0; index < 10; index++) {
+    const log = await readFile(join(path, 'rpc.jsonl'), 'utf8');
+    if (log.includes('"decision":"decline"')) break;
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  assert.equal(service.pending.size, 0);
+  assert.match(await readFile(join(path, 'rpc.jsonl'), 'utf8'), /"decision":"decline"/);
+  await service.interrupt(main.id);
+  while (main.activeTurn) await once(service, 'event');
+  await service.send({ id: main.id, text: 'APPROVAL', mode: 'write' });
+  while (!service.pending.size) await once(service, 'event');
+  const request = [...service.pending.values()][0];
+  assert.equal(request.view.conversationId, main.id);
+  await service.reply({ id: request.view.id, accept: false });
+  assert.equal(service.pending.size, 0);
+  await assert.rejects(service.reply({ id: request.view.id, accept: true }), /已经结束/);
+  await service.interrupt(main.id);
+  while (main.activeTurn) await once(service, 'event');
+  assert.equal(service.pending.size, 0);
+  await finish(service, main, 'after approval cancellation', 'write');
+}));
+
+test('read-only integrations are disabled by explicit configuration overrides', () => {
+  const overrides = readOnlyOverrides({ mcp_servers: { 'a.b': {}, other: {} }, plugins: { 'plugin@market': {} } });
+  assert.equal(overrides['mcp_servers."a.b".enabled'], false);
+  assert.equal(overrides['plugins."plugin@market".enabled'], false);
+  assert.equal(overrides['features.apps'], false);
+});
+
+test('first launch and ordinary new chats do not require a selected folder; existing history persists', async () => withService(async ({ service, store, path, workspace }) => {
+  await service.initialize();
+  const main = store.state.conversations[0];
+  const chatWorkspace = store.state.workspaces.find(item => item.id === main.workspaceId);
+  assert.equal(chatWorkspace.kind, 'chat');
+  assert.notEqual(chatWorkspace.path, workspace.path);
+  await finish(service, main);
+  await service.initialize();
+  assert.equal(store.state.conversations.length, 1);
+  const second = await service.createConversation();
+  assert.equal(second.workspaceId, main.workspaceId);
+  const project = await service.createConversation(workspace.id);
+  assert.equal(project.workspaceId, workspace.id);
+  const ordinary = await service.createConversation();
+  assert.equal(ordinary.workspaceId, main.workspaceId);
+  const recovered = new Store(path); await recovered.load();
+  const restored = new Service(recovered);
+  try {
+    await restored.initialize();
+    assert.equal(recovered.state.conversations.length, 4);
+    assert.equal(recovered.state.conversations[0].messages.at(-1).text, main.messages.at(-1).text);
+    assert.equal(recovered.state.workspaces.filter(item => item.kind === 'chat').length, 1);
+  } finally { await restored.close(); }
+}));
+
+test('Finder-style PATH supports both npm Codex version probe and read-only dialogue', async () => withService(async ({ service, path }) => {
+  const bin = join(path, 'bin');
+  await mkdir(bin);
+  await symlink(process.execPath, join(bin, 'node'));
+  const codex = join(bin, 'codex');
+  await symlink(fixture, codex);
+  const inheritedPath = process.env.PATH;
+  try {
+    process.env.PATH = '/usr/bin:/bin:/usr/sbin:/sbin';
+    await service.connect(codex);
+    assert.equal(service.runtime.status, 'ready');
+    assert.equal(service.runtime.version, 'codex-cli 0.142.0');
+    const main = await service.createConversation();
+    await finish(service, main);
+    await service.connect(codex);
+    await finish(service, main, 'after reconnect');
+    assert.equal(service.runtime.status, 'ready');
+    assert.equal(main.messages.filter(item => item.role === 'assistant').length, 2);
+  } finally {
+    if (inheritedPath === undefined) delete process.env.PATH; else process.env.PATH = inheritedPath;
+  }
+}));
+
+test('old process exit cannot reject a new connection during initialize', async () => {
+  const path = await mkdtemp(join(tmpdir(), 'aside-rpc-test-'));
+  const saved = { FAKE_RPC_LOG: process.env.FAKE_RPC_LOG, FAKE_SHUTDOWN_DELAY: process.env.FAKE_SHUTDOWN_DELAY, FAKE_INITIALIZE_DELAY: process.env.FAKE_INITIALIZE_DELAY };
+  const rpc = new CodexRPC();
+  const disconnected = [];
+  rpc.on('disconnected', error => disconnected.push(error.message));
+  try {
+    process.env.FAKE_RPC_LOG = join(path, 'rpc.jsonl');
+    process.env.FAKE_SHUTDOWN_DELAY = '80';
+    delete process.env.FAKE_INITIALIZE_DELAY;
+    await rpc.start(fixture);
+    rpc.stop();
+    disconnected.length = 0;
+    delete process.env.FAKE_SHUTDOWN_DELAY;
+    process.env.FAKE_INITIALIZE_DELAY = '200';
+    await rpc.start(fixture);
+    assert.match(await readFile(join(path, 'rpc.jsonl'), 'utf8'), /"shutdown":/);
+    assert.equal(rpc.ready, true);
+    assert.deepEqual(disconnected, []);
+    assert.equal((await rpc.request('model/list')).data[0].model, 'test-model');
+  } finally {
+    rpc.stop();
+    for (const [key, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[key]; else process.env[key] = value;
+    }
+    await rm(path, { recursive: true, force: true });
+  }
+});
+
+test('consecutive submissions are rejected and save errors cannot release an accepted write turn', { timeout: 10000 }, async () => withService(async ({ service, store, workspace }) => {
+  const main = await service.createConversation(workspace.id);
+  const other = await service.createConversation(workspace.id);
+  await finish(service, main, 'warm thread', 'write');
+  const notices = [];
+  service.on('event', event => { if (event.type === 'notice') notices.push(event.text); });
+  const save = store.save.bind(store);
+  let failNext = true;
+  store.save = () => {
+    if (failNext) { failNext = false; return Promise.reject(new Error('ENOSPC: no space left on device')); }
+    return save();
+  };
+  try {
+    const sending = service.send({ id: main.id, text: 'WAIT', mode: 'write' });
+    await assert.rejects(service.send({ id: main.id, text: 'duplicate', mode: 'write' }), /仍在运行/);
+    await sending;
+    assert.ok(main.activeTurn && main.activeTurn !== 'preparing');
+    assert.equal(main.error, undefined);
+    assert.equal(main.messages.at(-1).status, 'completed');
+    assert.ok(notices.some(text => text.includes('保存失败') && text.includes('ENOSPC')));
+    await assert.rejects(service.send({ id: other.id, text: 'other write', mode: 'write' }), /已有修改任务/);
+    await assert.rejects(service.terminal({ workspaceId: workspace.id, command: 'other write', mode: 'write' }), /已有修改任务/);
+    await service.interrupt(main.id);
+    while (main.activeTurn) await once(service, 'event');
+    await finish(service, other, 'write after interruption', 'write');
+  } finally { store.save = save; }
+}));
+
+test('interruption and recovery finish running tools without changing completed history', { timeout: 10000 }, async () => withService(async ({ service, store, path, workspace }) => {
+  const main = await service.createConversation(workspace.id);
+  await finish(service, main, 'completed history', 'write');
+  const completed = { ...main.tools[0] };
+  await service.send({ id: main.id, text: 'WAIT_TOOL', mode: 'write' });
+  while (!main.tools.some(tool => tool.status === 'running' && tool.output)) await once(service, 'event');
+  const running = main.tools.at(-1);
+  await store.save();
+  const recovered = new Store(path); await recovered.load();
+  const restored = recovered.state.conversations.find(item => item.id === main.id);
+  assert.equal(restored.activeTurn, undefined);
+  assert.equal(restored.tools.at(-1).status, 'interrupted');
+  assert.equal(restored.tools.at(-1).output, 'partial output\n');
+  assert.deepEqual(restored.tools[0], completed);
+  await service.interrupt(main.id);
+  while (main.activeTurn) await once(service, 'event');
+  assert.equal(running.status, 'interrupted');
+  assert.equal(running.output, 'partial output\n');
+  assert.deepEqual(main.tools[0], completed);
+}));
+
+test('RPC disconnection finishes running tools and allows a write after reconnect', { timeout: 10000 }, async () => withService(async ({ service, workspace }) => {
+  const main = await service.createConversation(workspace.id);
+  await service.send({ id: main.id, text: 'WAIT_TOOL', mode: 'write' });
+  while (!main.tools.some(tool => tool.status === 'running' && tool.output)) await once(service, 'event');
+  service.rpc.stop();
+  assert.equal(main.activeTurn, undefined);
+  assert.equal(main.tools.at(-1).status, 'failed');
+  assert.equal(main.tools.at(-1).output, 'partial output\n');
+  assert.equal(service.pending.size, 0);
+  await service.connect(fixture);
+  await finish(service, main, 'after reconnect', 'write');
+}));
+
+test('terminal preparation can be cancelled without submitting or disturbing a newer terminal', { timeout: 10000 }, async () => withService(async ({ service, path, workspace }) => {
+  const savedDelay = process.env.FAKE_INITIALIZE_DELAY;
+  const events = [];
+  service.on('event', event => { if (event.type === 'terminal') events.push(event); });
+  try {
+    process.env.FAKE_INITIALIZE_DELAY = '80';
+    const preparing = service.terminal({ workspaceId: workspace.id, command: 'CANCELLED_BEFORE_EXEC', mode: 'read' });
+    await service.stopTerminal();
+    assert.equal(events.at(-1).running, false);
+    assert.match(events.at(-1).text, /命令未执行/);
+    const current = service.terminal({ workspaceId: workspace.id, command: 'WAIT_TERMINAL', mode: 'write' });
+    while (!events.some(event => event.text === 'terminal output\n')) await once(service, 'event');
+    await preparing;
+    assert.equal(events.at(-1).running, true);
+    await assert.rejects(service.terminal({ workspaceId: workspace.id, command: 'duplicate', mode: 'write' }), /仍在运行/);
+    const other = await service.createConversation(workspace.id);
+    await assert.rejects(service.send({ id: other.id, text: 'conflicting write', mode: 'write' }), /已有修改任务/);
+    await service.stopTerminal();
+    await current;
+    assert.equal(events.at(-1).running, false);
+    const log = (await readFile(join(path, 'rpc.jsonl'), 'utf8')).trim().split('\n').map(JSON.parse);
+    assert.equal(log.filter(item => item.method === 'command/exec').length, 1);
+    assert.equal(log.find(item => item.method === 'command/exec').params.command.at(-1), 'WAIT_TERMINAL');
+    await finish(service, other, 'write after terminal stops', 'write');
+  } finally {
+    if (savedDelay === undefined) delete process.env.FAKE_INITIALIZE_DELAY; else process.env.FAKE_INITIALIZE_DELAY = savedDelay;
+  }
+}));
+
+test('cancelled write preparation releases its lock and ignores a late connection failure', { timeout: 10000 }, async () => withService(async ({ service, workspace }) => {
+  const connection = service.connection.bind(service);
+  let rejectPreparation;
+  const delayed = new Promise((resolve, reject) => { rejectPreparation = reject; });
+  service.connection = () => delayed;
+  const events = [];
+  service.on('event', event => { if (event.type === 'terminal') events.push(event); });
+  const preparing = service.terminal({ workspaceId: workspace.id, command: 'CANCELLED_WRITE', mode: 'write' });
+  await service.stopTerminal();
+  service.connection = connection;
+  const main = await service.createConversation(workspace.id);
+  await service.send({ id: main.id, text: 'WAIT', mode: 'write' });
+  const eventCount = events.length;
+  rejectPreparation(new Error('late initialization failure'));
+  await preparing;
+  assert.equal(events.length, eventCount);
+  const other = await service.createConversation(workspace.id);
+  await assert.rejects(service.send({ id: other.id, text: 'conflicting write', mode: 'write' }), /已有修改任务/);
+  await service.interrupt(main.id);
+  while (main.activeTurn) await once(service, 'event');
+  await finish(service, other, 'after stop', 'write');
+}));
+
+for (const status of ['completed', 'failed', 'interrupted']) {
+  test(`early ${status} and late start response/events cannot reclaim the next turn`, { timeout: 10000 }, async () => withService(async ({ service, store, path, workspace }) => {
+    const main = await service.createConversation(workspace.id);
+    const old = service.send({ id: main.id, text: `EARLY_${status}`, mode: 'write' });
+    await waitFor(() => main.messages.length > 1 && !main.activeTurn);
+    const oldAnswer = { ...main.messages.find(item => item.role === 'assistant') };
+    const oldTool = { ...main.tools[0] };
+    assert.equal(oldAnswer.status, status);
+    assert.equal(oldTool.status, status);
+    assert.equal(main.error, status === 'failed' ? 'injected early failure' : undefined);
+    await service.send({ id: main.id, text: 'WAIT_NEXT', mode: 'write' });
+    const nextTurn = main.activeTurn;
+    assert.ok(nextTurn && nextTurn !== oldAnswer.turnId);
+    await old;
+    const lateRequestId = `late-approval-after-old-response-${oldAnswer.turnId}`;
+    await waitFor(async () => {
+      const log = (await readFile(join(path, 'rpc.jsonl'), 'utf8')).trim().split('\n').map(JSON.parse);
+      return log.some(item => item.id === lateRequestId && item.error);
+    });
+    assert.equal(main.activeTurn, nextTurn);
+    assert.equal(main.error, undefined);
+    assert.equal(service.pending.size, 0);
+    assert.deepEqual(main.messages.find(item => item.id === oldAnswer.id), oldAnswer);
+    assert.deepEqual(main.tools[0], oldTool);
+    const other = await service.createConversation(workspace.id);
+    await assert.rejects(service.send({ id: other.id, text: 'CONFLICT', mode: 'write' }), /已有修改任务/);
+    const saved = await savedState(store, path);
+    assert.equal(saved.conversations.find(item => item.id === main.id).activeTurn, nextTurn);
+    const log = (await readFile(join(path, 'rpc.jsonl'), 'utf8')).trim().split('\n').map(JSON.parse);
+    for (const requestId of [`late-approval-before-next-start-${oldAnswer.turnId}`, lateRequestId]) {
+      assert.ok(log.some(item => item.id === requestId && item.error?.message === '这个任务已经结束'));
+    }
+    await service.interrupt(main.id);
+    await waitFor(() => !main.activeTurn);
+    await finish(service, other, 'write after next stops', 'write');
+  }));
+}
+
+test('late start rejection does not fail a newer turn or release its workspace lock', { timeout: 10000 }, async () => withService(async ({ service, store, path, workspace }) => {
+  const main = await service.createConversation(workspace.id);
+  const other = await service.createConversation(workspace.id);
+  const old = service.send({ id: main.id, text: 'LATE_REJECT', mode: 'write' }).catch(error => error.message);
+  await waitFor(() => main.messages.length > 1 && !main.activeTurn);
+  await service.send({ id: main.id, text: 'WAIT_NEXT', mode: 'write' });
+  const nextTurn = main.activeTurn;
+  assert.equal(await old, 'injected late start rejection');
+  await waitFor(async () => {
+    const log = (await readFile(join(path, 'rpc.jsonl'), 'utf8')).trim().split('\n').map(JSON.parse);
+    return log.some(item => item.id?.startsWith?.('late-approval-after-old-response-') && item.error);
+  });
+  assert.equal(main.activeTurn, nextTurn);
+  assert.equal(main.error, undefined);
+  await assert.rejects(service.send({ id: other.id, text: 'CONFLICT', mode: 'write' }), /已有修改任务/);
+  assert.equal((await savedState(store, path)).conversations.find(item => item.id === main.id).activeTurn, nextTurn);
+}));
+
+for (const saveFails of [false, true]) {
+  test(`preparation disconnect and late thread save ${saveFails ? 'failure' : 'success'} cannot submit or unlock a newer writer`, { timeout: 10000 }, async () => withService(async ({ service, store, path, workspace }) => {
+    const main = await service.createConversation(workspace.id);
+    const other = await service.createConversation(workspace.id);
+    const save = store.save.bind(store);
+    let entered, resolveSave, rejectSave, held = false;
+    const preparation = new Promise(resolve => { entered = resolve; });
+    const delayedSave = new Promise((resolve, reject) => { resolveSave = resolve; rejectSave = reject; });
+    store.save = () => {
+      if (!held && main.threadId && main.activeTurn === 'preparing') {
+        held = true; entered();
+        return delayedSave.then(save);
+      }
+      return save();
+    };
+    try {
+      const old = service.send({ id: main.id, text: 'OLD_PREPARING', mode: 'write' }).catch(error => error.message);
+      await preparation;
+      service.rpc.stop();
+      assert.equal(main.activeTurn, undefined);
+      const disconnectError = main.error;
+      await service.connect(fixture);
+      await service.send({ id: other.id, text: 'WAIT', mode: 'write' });
+      const nextTurn = other.activeTurn;
+      if (saveFails) rejectSave(new Error('injected late ENOSPC'));
+      else resolveSave();
+      assert.match(await old, saveFails ? /ENOSPC/ : /连接已关闭/);
+      assert.equal(main.error, disconnectError);
+      assert.equal(other.activeTurn, nextTurn);
+      const third = await service.createConversation(workspace.id);
+      await assert.rejects(service.send({ id: third.id, text: 'CONFLICT', mode: 'write' }), /已有修改任务/);
+      const log = (await readFile(join(path, 'rpc.jsonl'), 'utf8')).trim().split('\n').map(JSON.parse);
+      assert.ok(!log.some(item => item.method === 'turn/start' && item.params.input[0].text === 'OLD_PREPARING'));
+      const saved = await savedState(store, path);
+      assert.equal(saved.conversations.find(item => item.id === main.id).activeTurn, undefined);
+      assert.equal(saved.conversations.find(item => item.id === other.id).activeTurn, nextTurn);
+    } finally { store.save = save; }
+  }));
+}
+
+test('read-process preparation disconnect releases the task and allows retry and recovery', { timeout: 10000 }, async () => withService(async ({ service, store, path, workspace }) => {
+  const main = await service.createConversation(workspace.id);
+  const other = await service.createConversation(workspace.id);
+  const previous = process.env.FAKE_INITIALIZE_EXIT;
+  try {
+    process.env.FAKE_INITIALIZE_EXIT = '1';
+    await assert.rejects(service.send({ id: main.id, text: 'PREPARE_READ', mode: 'read' }), /进程已退出/);
+    assert.equal(main.activeTurn, undefined);
+    assert.equal(main.messages.length, 0);
+    assert.equal(service.runtime.status, 'ready');
+    delete process.env.FAKE_INITIALIZE_EXIT;
+    await service.send({ id: main.id, text: 'WAIT_READ_RETRY', mode: 'read' });
+    await service.send({ id: other.id, text: 'WAIT_WRITE', mode: 'write' });
+    const saved = await savedState(store, path);
+    assert.ok(saved.conversations.find(item => item.id === main.id).activeTurn);
+    const restored = new Store(path); await restored.load();
+    assert.equal(restored.state.conversations.find(item => item.id === main.id).activeTurn, undefined);
+    assert.equal(restored.state.conversations.find(item => item.id === other.id).activeTurn, undefined);
+    await service.interrupt(main.id);
+    await service.interrupt(other.id);
+    await waitFor(() => !main.activeTurn && !other.activeTurn);
+  } finally {
+    if (previous === undefined) delete process.env.FAKE_INITIALIZE_EXIT;
+    else process.env.FAKE_INITIALIZE_EXIT = previous;
+  }
+}));

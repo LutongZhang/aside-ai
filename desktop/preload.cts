@@ -1,0 +1,36 @@
+import { contextBridge, ipcRenderer } from 'electron';
+import type { DesktopAPI, DesktopEvent } from '../shared/models.js';
+const invoke = (method: string, input?: unknown) => ipcRenderer.invoke(`aside:${method}`, input);
+const uiState = (content?: string): string | null => {
+  const result = ipcRenderer.sendSync('aside:uiState', content);
+  if (result.error) throw new Error(result.error);
+  return result.value;
+};
+const api: DesktopAPI = {
+  loadUI: () => uiState(),
+  saveUI: content => { uiState(content); },
+  snapshot: () => invoke('snapshot'),
+  connect: path => invoke('connect', path),
+  chooseWorkspace: () => invoke('chooseWorkspace'),
+  createConversation: id => invoke('createConversation', id),
+  createComment: input => invoke('createComment', input),
+  send: input => invoke('send', input),
+  interrupt: id => invoke('interrupt', id),
+  resolve: (id, resolved) => invoke('resolve', { id, resolved }),
+  reply: input => invoke('reply', input),
+  preferences: input => invoke('preferences', input),
+  login: () => invoke('login'),
+  pickImages: () => invoke('pickImages'),
+  files: (workspaceId, directory) => invoke('files', { workspaceId, directory }),
+  readFile: (workspaceId, path) => invoke('readFile', { workspaceId, path }),
+  terminal: input => invoke('terminal', input),
+  stopTerminal: () => invoke('stopTerminal'),
+  exportConversation: id => invoke('exportConversation', id),
+  openExternal: url => invoke('openExternal', url),
+  subscribe: listener => {
+    const handler = (_event: unknown, value: DesktopEvent) => listener(value);
+    ipcRenderer.on('aside:event', handler);
+    return () => { ipcRenderer.removeListener('aside:event', handler); };
+  }
+};
+contextBridge.exposeInMainWorld('aside', api);
