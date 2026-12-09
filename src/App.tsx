@@ -2,6 +2,7 @@ import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Icon } from './Icon';
 import { AnnotatedText } from './AnnotatedText';
 import { blocks } from './blocks';
+import { linkTarget } from './links';
 import { loadUI, saveUI } from './storage';
 import type { UIState } from './storage';
 import type { Anchor, Conversation, DesktopAPI, Message, Mode, PendingRequest, Snapshot, Tool, Workspace } from '../shared/models';
@@ -102,6 +103,18 @@ export function App() {
 
   async function run<T>(operation: () => Promise<T>): Promise<T | undefined> {
     try { return await operation(); } catch (error: any) { setNotice(error.message.replace(/^Error invoking remote method '[^']+': (Error: )?/, '')); }
+  }
+  async function openLink(workspaceId: string, href: string) {
+    if (!api) { setNotice('请在 Aside 桌面 App 中打开链接'); return; }
+    const target = linkTarget(href);
+    if (!target) return;
+    await run(async () => {
+      if (target.kind === 'web') await api.openExternal(target.value);
+      else {
+        const saved = await api.saveFile(workspaceId, target.value);
+        if (saved) setNotice(`已保存到 ${saved}`);
+      }
+    });
   }
   function draft(id?: string) { return id ? ui.drafts[id] ?? '' : ''; }
   function setDraft(id: string, value: string) { setUI(previous => ({ ...previous, drafts: { ...previous.drafts, [id]: value } })); }
@@ -222,7 +235,7 @@ export function App() {
           const owners = related.filter(thread => thread.anchors.some(anchor => anchor.blockId === block.id));
           return <div key={block.id} className={`answer-block ${block.kind}`}>
             <div data-selectable={inComment ? undefined : block.id} data-answer={message.id}>
-              <AnnotatedText block={block} threads={inComment ? [] : related} activeId={ui.comment ?? null} onOpen={openComment} />
+              <AnnotatedText block={block} threads={inComment ? [] : related} activeId={ui.comment ?? null} onOpen={openComment} onLink={href => void openLink(owner.workspaceId, href)} />
             </div>
             {!inComment && owners.length > 0 && <button className="margin-marker" title={`${owners.length} 条段落讨论`} onClick={() => openComment(owners[0].id)}><Icon name="chat" size={13} /><span>{owners.length}</span></button>}
           </div>;

@@ -1,8 +1,30 @@
 #!/usr/bin/env node
 import { createInterface } from 'node:readline';
-import { appendFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, unlinkSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 if (process.argv.includes('--version')) { console.log('codex-cli 0.142.0'); process.exit(0); }
 const send = message => process.stdout.write(JSON.stringify(message) + '\n');
+const lockDirectory = process.env.FAKE_RPC_LOG && join(dirname(process.env.FAKE_RPC_LOG), 'thread-locks');
+const threads = new Set();
+function claimThread(threadId, requestId) {
+  if (threads.has(threadId)) return true;
+  if (lockDirectory) {
+    mkdirSync(lockDirectory, { recursive: true });
+    try { writeFileSync(join(lockDirectory, threadId), String(process.pid), { flag: 'wx' }); }
+    catch (error) {
+      if (error.code !== 'EEXIST') throw error;
+      send({ id: requestId, error: { code: -32000, message: `thread ${threadId} already has an active writer` } });
+      return false;
+    }
+  }
+  threads.add(threadId);
+  return true;
+}
+function releaseThread(threadId) {
+  if (!threads.delete(threadId) || !lockDirectory) return;
+  unlinkSync(join(lockDirectory, threadId));
+}
+process.on('exit', () => { for (const threadId of threads) releaseThread(threadId); });
 if (process.env.FAKE_SHUTDOWN_DELAY) {
   const keepAlive = setInterval(() => {}, 1000);
   process.on('SIGTERM', () => {
@@ -12,7 +34,7 @@ if (process.env.FAKE_SHUTDOWN_DELAY) {
       process.exit(0);
     }, Number(process.env.FAKE_SHUTDOWN_DELAY));
   });
-}
+} else process.on('SIGTERM', () => process.exit(0));
 let count = 0;
 const turns = new Map();
 const commands = new Map();
@@ -43,8 +65,23 @@ createInterface({ input: process.stdin }).on('line', line => {
   else if (method === 'model/list') reply({ data: [{ model: 'test-model', displayName: 'Test', hidden: false, isDefault: true, supportedReasoningEfforts: [{ reasoningEffort: 'medium' }], defaultReasoningEffort: 'medium', inputModalities: ['text', 'image'] }] });
   else if (method === 'account/read') reply({ account: { type: 'chatgpt', planType: 'plus' }, requiresOpenaiAuth: true });
   else if (method === 'config/read') reply({ config: { model: 'test-model', mcp_servers: { external: { enabled: true } } } });
-  else if (method === 'thread/start') reply({ thread: { id: `thread-${process.pid}-${++count}`, turns: [] } });
-  else if (method === 'thread/resume') reply({ thread: { id: params.threadId, turns: [] } });
+  else if (method === 'thread/start') {
+    const threadId = `thread-${process.pid}-${++count}`;
+    if (claimThread(threadId, id)) reply({ thread: { id: threadId, turns: [] } });
+  }
+  else if (method === 'thread/resume') {
+    if (claimThread(params.threadId, id)) reply({ thread: { id: params.threadId, turns: [] } });
+  }
+  else if (method === 'thread/unsubscribe') {
+    if (!threads.has(params.threadId)) { reply({ status: 'notLoaded' }); return; }
+    reply({ status: 'unsubscribed' });
+    if (!process.argv.includes('thread_unload_delay_secs=0')) return;
+    // Codex acknowledges the request before the writer has finished shutting down.
+    setTimeout(() => {
+      releaseThread(params.threadId);
+      send({ method: 'thread/closed', params: { threadId: params.threadId } });
+    }, 30);
+  }
   else if (method === 'turn/start') {
     const turnId = `turn-${process.pid}-${++count}`, threadId = params.threadId, itemId = `answer-${turnId}`;
     turns.set(turnId, threadId);

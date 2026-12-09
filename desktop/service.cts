@@ -167,7 +167,8 @@ export class Service extends EventEmitter {
     return this.readRPC;
   }
   private async ensureThread(conversation: Conversation, rpc: CodexRPC, mode: Mode) {
-    if (this.loaded.get(conversation.id) === rpc) return;
+    const owner = this.loaded.get(conversation.id);
+    if (owner === rpc) return;
     const cwd = this.workspace(conversation.workspaceId).path;
     const config = mode === 'read' ? (await this.rpc.request('config/read', { cwd, includeLayers: false })).config : {};
     const common = {
@@ -177,6 +178,10 @@ export class Service extends EventEmitter {
       config: mode === 'read' ? readOnlyOverrides(config) : undefined,
       developerInstructions: `你是 Aside 中的 ${conversation.kind === 'main' ? '主对话' : '原文旁的独立讨论'}。使用中文。${mode === 'read' ? '本次只读解释，禁止修改文件、调用远端写入接口或绕过沙箱。' : '用户已选择执行模式，可以在工作目录内修改；扩大权限仍需用户批准。'} ${conversation.kind === 'comment' ? '独立保留本讨论历史；同步来的主对话仅作背景，本次 task 决定行动。引用原文版本保持不变。' : ''}`
     };
+    if (owner && conversation.threadId) {
+      await owner.unsubscribe(conversation.threadId);
+      if (this.loaded.get(conversation.id) === owner) this.loaded.delete(conversation.id);
+    }
     const result = conversation.threadId
       ? await rpc.request('thread/resume', { threadId: conversation.threadId, ...common })
       : await rpc.request('thread/start', common);

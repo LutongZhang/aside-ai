@@ -23,6 +23,7 @@ const api: DesktopAPI = {
   pickImages: () => invoke('pickImages'),
   files: (workspaceId, directory) => invoke('files', { workspaceId, directory }),
   readFile: (workspaceId, path) => invoke('readFile', { workspaceId, path }),
+  saveFile: (workspaceId, path) => invoke('saveFile', { workspaceId, path }),
   terminal: input => invoke('terminal', input),
   stopTerminal: () => invoke('stopTerminal'),
   exportConversation: id => invoke('exportConversation', id),

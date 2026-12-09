@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "defaultActionId": "desktop-installed",
+  "actions": [
+    {
+      "id": "desktop-installed",
+      "name": "Aside（已安装桌面版）",
+      "command": "open -a \"$HOME/Desktop/Aside.app\"",
+      "cwd": ".",
+      "background": false,
+      "source": "agent",
+      "open": {
+        "type": "terminal"
+      }
+    }
+  ]
+}

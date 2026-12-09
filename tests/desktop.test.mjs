@@ -125,6 +125,86 @@ test('read-only integrations are disabled by explicit configuration overrides', 
   assert.equal(overrides['features.apps'], false);
 });
 
+test('mode changes release only their thread and wait for its writer to close', { timeout: 10000 }, async () => withService(async ({ service, workspace }) => {
+  const main = await service.createConversation(workspace.id);
+  await finish(service, main, 'initial read');
+  const threadId = main.threadId;
+  const answer = main.messages.at(-1);
+  const original = structuredClone(answer);
+  const comment = await service.createComment({
+    parentId: main.id, answerId: answer.id, quote: 'First paragraph.',
+    anchors: [{ blockId: `${answer.id}:0`, start: 0, end: 16 }]
+  });
+  await service.send({ id: comment.id, text: 'WAIT_INDEPENDENT_READ', mode: 'read' });
+  const commentTurn = comment.activeTurn;
+  const readProcess = service.readRPC;
+  for (const mode of ['write', 'read', 'write', 'read']) {
+    await finish(service, main, `switch to ${mode}`, mode);
+    assert.equal(main.threadId, threadId);
+    assert.equal(comment.activeTurn, commentTurn);
+    assert.equal(comment.error, undefined);
+    assert.equal(readProcess.ready, true);
+  }
+  assert.equal(main.messages.filter(message => message.role === 'assistant').length, 5);
+  assert.deepEqual(main.messages.find(message => message.id === answer.id), original);
+  assert.equal(comment.answerId, answer.id);
+  await service.interrupt(comment.id);
+  await waitFor(() => !comment.activeTurn);
+}));
+
+test('failed mode handoff can resume the old mode and retry execution with the same history', { timeout: 10000 }, async () => withService(async ({ service, workspace }) => {
+  const main = await service.createConversation(workspace.id);
+  await finish(service, main, 'initial read');
+  const threadId = main.threadId;
+  const history = structuredClone(main.messages);
+  const request = service.rpc.request.bind(service.rpc);
+  let failNext = true;
+  service.rpc.request = (method, params, timeout) => {
+    if (method === 'thread/resume' && failNext) {
+      failNext = false;
+      return Promise.reject(new Error('injected resume failure'));
+    }
+    return request(method, params, timeout);
+  };
+  try {
+    await assert.rejects(service.send({ id: main.id, text: 'failed execution', mode: 'write' }), /injected resume failure/);
+    assert.equal(main.activeTurn, undefined);
+    assert.deepEqual(main.messages, history);
+    assert.equal(service.loaded.has(main.id), false);
+    await finish(service, main, 'read after failed handoff', 'read');
+    await finish(service, main, 'retry execution', 'write');
+    assert.equal(main.threadId, threadId);
+    assert.deepEqual(main.messages.slice(0, history.length), history);
+  } finally { service.rpc.request = request; }
+}));
+
+test('failed unsubscribe preserves the old owner and permits a later mode switch', { timeout: 10000 }, async () => withService(async ({ service, workspace }) => {
+  const main = await service.createConversation(workspace.id);
+  await finish(service, main, 'initial read');
+  const threadId = main.threadId;
+  const owner = service.readRPC;
+  const request = owner.request.bind(owner);
+  const listeners = owner.listenerCount('notification');
+  let failNext = true;
+  owner.request = (method, params, timeout) => {
+    if (method === 'thread/unsubscribe' && failNext) {
+      failNext = false;
+      return Promise.reject(new Error('injected unsubscribe failure'));
+    }
+    return request(method, params, timeout);
+  };
+  try {
+    await assert.rejects(service.send({ id: main.id, text: 'failed switch', mode: 'write' }), /injected unsubscribe failure/);
+    assert.equal(service.loaded.get(main.id), owner);
+    assert.equal(main.activeTurn, undefined);
+    assert.equal(owner.listenerCount('notification'), listeners);
+    await finish(service, main, 'continue read', 'read');
+    await finish(service, main, 'retry switch', 'write');
+    assert.equal(main.threadId, threadId);
+    assert.equal(owner.listenerCount('notification'), listeners);
+  } finally { owner.request = request; }
+}));
+
 test('first launch and ordinary new chats do not require a selected folder; existing history persists', async () => withService(async ({ service, store, path, workspace }) => {
   await service.initialize();
   const main = store.state.conversations[0];

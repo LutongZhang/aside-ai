@@ -6,7 +6,7 @@ Aside 使用 Electron + React，通过 stdin/stdout JSON-RPC 连接本机 `codex
 
 ## 启动
 
-要求 macOS Apple Silicon、Node.js 22+、已安装并登录的 Codex CLI。本版按 **Codex 0.142.0** 的实际协议实现；其他版本需要重新验证。
+要求 macOS Apple Silicon、Node.js 22+、已安装并登录的 Codex CLI。本版按 **Codex 0.174.0** 的实际协议适配；其他版本需要重新验证。
 
 ```bash
 npm install
@@ -34,8 +34,10 @@ npm run desktop:dev
 - 重新生成主回答时保留旧版本和未发送草稿；旧评论继续引用旧版，可主动定位。旧回答的展开状态随阅读位置保存，正常退出再打开仍可继续阅读。没有隐式回写主回答的操作。
 - 展开或收起辅助栏不改变桌面正文宽度；回复流式生成不自动滚动正文。「回到最新」由用户主动点击。
 - 默认「只读」使用禁写且禁止 Shell 网络的沙箱，并关闭 MCP、Apps、插件、Hooks、浏览器和桌面操作。选择「执行」后允许写入工作目录；扩大权限的请求显示在相应对话中。
+- Aside 启动 Codex 时设置 `thread_unload_delay_secs=0`。只读与执行切换时先释放当前 thread，等待 Codex 确认会话关闭，再由另一进程恢复同一 thread；对话历史保留，其他讨论继续运行。
 - 同一个工作目录只允许一个修改任务。独立 thread 共享当前工作目录，不会复制或恢复文件。
 - 文件栏预览当前目录的文本；Diff 显示 Agent 的文件差异；终端和工具详情使用覆盖面板。
+- 回答中的链接可点击：网页链接在浏览器打开，本地文件链接弹出「保存文件」窗口，可将 PPT 等产物另存到指定位置。支持绝对路径、相对路径和 `file://`，源文件须位于对应工作目录内；选中文字不会触发下载。
 - 支持停止任务、图片输入、审批与询问卡片、登录入口、Markdown 导出、深色外观。
 
 ## 构建和验证
@@ -50,7 +52,7 @@ npm run package
 
 `test:integration` 使用显式测试替身验证 RPC、上下文、持久化、版本和权限，不调用模型。真实 Codex 验证脚本为 `scripts/verify-live.mjs`；先用 `scripts/probe-codex.mjs` 创建工作区内的隔离测试数据目录。测试目录和认证文件均已加入 `.gitignore`，不会进入应用包。
 
-Mac 分发包位于 `release/Aside-0.2.5-arm64-mac.zip`，解压后打开 `Aside.app`，也可将它拖到「应用程序」。
+Mac 分发包位于 `release/Aside-0.2.7-arm64-mac.zip`，解压后打开 `Aside.app`，也可将它拖到「应用程序」。
 
 ## 本版边界
 
@@ -61,5 +63,5 @@ Mac 分发包位于 `release/Aside-0.2.5-arm64-mac.zip`，解压后打开 `Aside
 - 原文引用、会话映射采用串行原子 JSON 存储并保留上一份备份；草稿、外观、阅读位置和旧回答展开状态由主进程接收，正常退出时写入 `ui-state.json`，重开时优先恢复。已有本地网页存储自动迁入这条保存路径。
 - 不内置 Codex 二进制或登录凭据。分发后的 App 需要目标机器上可用的 Codex 登录。
 
-实现结构与交互约束见 [UI设计.md](UI设计.md)。
+实现结构与交互约束见 [UI_design.md](UI_design.md)。
 # aside-ai

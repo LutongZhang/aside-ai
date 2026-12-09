@@ -1,9 +1,10 @@
 import { app, BrowserWindow, dialog, ipcMain, Menu, session, shell } from 'electron';
-import { isAbsolute, join, relative, resolve } from 'node:path';
+import { join, resolve } from 'node:path';
 import { closeSync, fsyncSync, openSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
-import { readFile, readdir, realpath, stat, writeFile } from 'node:fs/promises';
+import { readFile, readdir, stat, writeFile } from 'node:fs/promises';
 import { Store } from './store.cjs';
 import { Service } from './service.cjs';
+import { saveWorkspaceFile, workspacePath } from './files.cjs';
 
 if (process.env.ASIDE_DATA_DIR) app.setPath('userData', resolve(process.env.ASIDE_DATA_DIR));
 app.setName('Aside');
@@ -24,12 +25,7 @@ function flushUI() {
 }
 
 async function safePath(workspaceId: string, input: string) {
-  const workspace = service.store.state.workspaces.find(item => item.id === workspaceId);
-  if (!workspace) throw new Error('工作目录不存在');
-  const actual = await realpath(isAbsolute(input) ? input : join(workspace.path, input));
-  const relation = relative(workspace.path, actual);
-  if (relation.startsWith('../') || relation === '..' || isAbsolute(relation)) throw new Error('文件位于工作目录之外');
-  return actual;
+  return workspacePath(service.store.state.workspaces, workspaceId, input);
 }
 async function external(url: string) {
   const parsed = new URL(url);
@@ -86,6 +82,10 @@ function registerIPC() {
       if (bytes.includes(0)) throw new Error('此文件不是文本文件');
       return bytes.toString('utf8');
     },
+    saveFile: ({ workspaceId, path }) => saveWorkspaceFile(service.store.state.workspaces, workspaceId, path, async name => {
+      const result = await dialog.showSaveDialog(window!, { title: '保存文件', defaultPath: join(app.getPath('downloads'), name) });
+      return result.canceled ? null : result.filePath ?? null;
+    }),
     terminal: input => service.terminal(input),
     stopTerminal: () => service.stopTerminal(),
     exportConversation: async id => {

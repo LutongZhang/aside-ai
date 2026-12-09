@@ -1,6 +1,7 @@
 export type Mode = 'read' | 'write';
 export type Anchor = { blockId: string; start: number; end: number };
-export type Block = { id: string; kind: 'paragraph' | 'heading' | 'code' | 'callout' | 'table'; text: string };
+export type TextLink = { start: number; end: number; href: string };
+export type Block = { id: string; kind: 'paragraph' | 'heading' | 'code' | 'callout' | 'table'; text: string; links?: TextLink[] };
 export type Message = {
   id: string; role: 'user' | 'assistant'; text: string; turnId: string;
   status: 'streaming' | 'completed' | 'interrupted' | 'failed'; createdAt: number;
@@ -56,6 +57,7 @@ export type DesktopAPI = {
   pickImages(): Promise<string[]>;
   files(workspaceId: string, directory: string): Promise<{ name: string; path: string; directory: boolean }[]>;
   readFile(workspaceId: string, path: string): Promise<string>;
+  saveFile(workspaceId: string, path: string): Promise<string | null>;
   terminal(input: { workspaceId: string; command: string; mode: Mode }): Promise<void>;
   stopTerminal(): Promise<void>;
   exportConversation(id: string): Promise<string | null>;
