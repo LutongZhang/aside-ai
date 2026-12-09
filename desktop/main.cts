@@ -5,6 +5,7 @@ import { readFile, readdir, stat, writeFile } from 'node:fs/promises';
 import { Store } from './store.cjs';
 import { Service } from './service.cjs';
 import { saveWorkspaceFile, workspacePath } from './files.cjs';
+import { forgetDiscussion } from '../shared/discussions.js';
 
 if (process.env.ASIDE_DATA_DIR) app.setPath('userData', resolve(process.env.ASIDE_DATA_DIR));
 app.setName('Aside');
@@ -57,7 +58,18 @@ function registerIPC() {
     },
     createConversation: id => service.createConversation(id),
     createComment: input => service.createComment(input),
+    deleteComment: async id => {
+      const deleted = await service.deleteComment(id);
+      if (uiState) {
+        uiState = JSON.stringify(forgetDiscussion(JSON.parse(uiState), deleted)); uiDirty = true;
+        try { flushUI(); }
+        catch (error: any) { window?.webContents.send('aside:event', { type: 'notice', text: `讨论已删除，界面状态保存失败：${error.message}` }); }
+      }
+      return deleted;
+    },
     send: input => service.send(input),
+    applyRewrite: input => service.applyRewrite(input),
+    restoreAnswer: input => service.restoreAnswer(input),
     interrupt: id => service.interrupt(id),
     resolve: input => service.resolve(input.id, input.resolved),
     reply: input => service.reply(input),

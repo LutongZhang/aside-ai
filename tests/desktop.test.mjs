@@ -11,6 +11,10 @@ const { Store } = require('../dist-desktop/desktop/store.cjs');
 const { Service } = require('../dist-desktop/desktop/service.cjs');
 const { CodexRPC } = require('../dist-desktop/desktop/rpc.cjs');
 const { commentInput, parentSnapshot, readOnlyOverrides } = require('../dist-desktop/desktop/context.cjs');
+const { latestAnswer, commentTarget, currentAnswers } = require('../dist-desktop/shared/revisions.cjs');
+const { selectionRange, blocks: mappedBlocks } = await import('../dist-desktop/shared/markdown.js');
+const { forgetDiscussion } = await import('../dist-desktop/shared/discussions.js');
+const { commentAnchors } = await import('../dist-desktop/shared/annotations.js');
 const fixture = resolve('tests/fake-codex.mjs');
 await chmod(fixture, 0o700);
 
@@ -45,6 +49,420 @@ async function savedState(store, path) {
   await store.save(); await store.flush();
   return JSON.parse(await readFile(join(path, 'state.json'), 'utf8'));
 }
+
+async function paragraphComment(service, main, answer, index) {
+  const block = mappedBlocks(answer.text, answer.id)[index];
+  return service.createComment({ parentId: main.id, answerId: answer.id, quote: block.text, anchors: [{ blockId: block.id, start: 0, end: block.text.length }] });
+}
+
+test('applying rewrites keeps unrelated markers mapped through Markdown block changes and reload', async () => withService(async ({ service, store, path, workspace }) => {
+  const main = await service.createConversation(workspace.id); await finish(service, main);
+  const original = main.messages.at(-1);
+  original.text = 'First paragraph.\n\n重复 **词语** 与 [链接](https://example.com)\n\n重复 **词语** 与 [链接](https://example.com)\n\n```js\nconst n = 1;\n```\n\n- list item';
+  const first = await paragraphComment(service, main, original, 0);
+  const create = (index, start, end) => service.createComment({
+    parentId: main.id, answerId: original.id,
+    quote: mappedBlocks(original.text, original.id)[index].text.slice(start, end),
+    anchors: [{ blockId: `${original.id}:${index}`, start, end }]
+  });
+  const second = await create(1, 3, 5), third = await create(2, 3, 5);
+  const code = await create(3, 6, 7), list = await create(4, 2, 6);
+  assert.equal(list.sourceRange, undefined);
+  const before = structuredClone([second, third, code, list]);
+  await finish(service, first, 'New first paragraph');
+  const v2 = await service.applyRewrite({
+    commentId: first.id, proposalId: first.messages.at(-1).rewrite.id,
+    replacement: '# New title\n\nNew first paragraph, longer.'
+  });
+  assert.deepEqual(commentAnchors(main, first, v2), [
+    { blockId: `${v2.id}:0`, start: 0, end: 9 }, { blockId: `${v2.id}:1`, start: 0, end: 28 }
+  ]);
+  for (const [comment, index, start, end] of [[second, 2, 3, 5], [third, 3, 3, 5], [code, 4, 6, 7], [list, 5, 2, 6]]) {
+    assert.deepEqual(commentAnchors(main, comment, v2), [{ blockId: `${v2.id}:${index}`, start, end }]);
+    assert.deepEqual(commentAnchors(main, comment, original), comment.anchors);
+  }
+  assert.deepEqual([second, third, code, list], before);
+  await finish(service, second, 'Changed selected words');
+  const v3 = await service.applyRewrite({
+    commentId: second.id, proposalId: second.messages.at(-1).rewrite.id, replacement: 'Changed words'
+  });
+  assert.deepEqual(commentAnchors(main, second, v3), [{ blockId: `${v3.id}:2`, start: 3, end: 16 }]);
+  assert.deepEqual(commentAnchors(main, third, v3), [{ blockId: `${v3.id}:3`, start: 3, end: 5 }]);
+  assert.deepEqual(commentAnchors(main, code, v3), [{ blockId: `${v3.id}:4`, start: 6, end: 7 }]);
+  assert.deepEqual(commentAnchors(main, list, v3), [{ blockId: `${v3.id}:5`, start: 2, end: 6 }]);
+  assert.equal(second.answerId, original.id); assert.equal(second.quote, '词语');
+  await savedState(store, path);
+  const recovered = new Store(path); await recovered.load();
+  const restoredMain = recovered.state.conversations.find(item => item.id === main.id);
+  for (const comment of [first, second, third, code, list]) {
+    const restoredComment = recovered.state.conversations.find(item => item.id === comment.id);
+    assert.deepEqual(restoredComment, JSON.parse(JSON.stringify(comment)));
+    assert.deepEqual(commentAnchors(restoredMain, restoredComment, restoredMain.messages.at(-1)), commentAnchors(main, comment, v3));
+  }
+}));
+
+test('overlapping and regenerated text retains original discussions without attaching them to changed text', async () => withService(async ({ service, workspace }) => {
+  const main = await service.createConversation(workspace.id); await finish(service, main);
+  const original = main.messages.at(-1);
+  const first = await paragraphComment(service, main, original, 0);
+  const overlapping = await paragraphComment(service, main, original, 0);
+  const second = await paragraphComment(service, main, original, 1);
+  await finish(service, first, 'New first paragraph');
+  const v2 = await service.applyRewrite({ commentId: first.id, proposalId: first.messages.at(-1).rewrite.id, replacement: 'New first paragraph' });
+  assert.equal(commentAnchors(main, first, v2).length, 1);
+  assert.deepEqual(commentAnchors(main, overlapping, v2), []);
+  assert.deepEqual(commentAnchors(main, overlapping, original), overlapping.anchors);
+  const newer = await paragraphComment(service, main, v2, 1);
+  assert.deepEqual(commentAnchors(main, newer, original), [{ blockId: `${original.id}:1`, start: 0, end: 17 }]);
+  await finish(service, second, 'Changed second paragraph');
+  const v3 = await service.applyRewrite({ commentId: second.id, proposalId: second.messages.at(-1).rewrite.id, replacement: 'Changed second paragraph' });
+  assert.equal(commentAnchors(main, second, v3).length, 1);
+  assert.equal(commentAnchors(main, second, v2).length, 1);
+  assert.deepEqual(commentAnchors(main, newer, v3), []);
+  await finish(service, main, 'Regenerate', 'read', { regenerate: v3.id });
+  const regenerated = main.messages.at(-1);
+  for (const comment of [first, overlapping, second, newer]) {
+    assert.deepEqual(commentAnchors(main, comment, regenerated), []);
+    assert.ok(service.snapshot().state.conversations.some(item => item.id === comment.id));
+    assert.deepEqual(commentAnchors(main, comment, main.messages.find(item => item.id === comment.answerId)), comment.anchors);
+  }
+}));
+
+test('deleting a discussion persists its removal, preserves adopted revisions and cleans only its UI drafts', async () => withService(async ({ service, store, path, workspace }) => {
+  const main = await service.createConversation(workspace.id); await finish(service, main);
+  const original = main.messages.at(-1);
+  const first = await paragraphComment(service, main, original, 0), second = await paragraphComment(service, main, original, 1);
+  await finish(service, first, 'New first paragraph');
+  const proposal = first.messages.at(-1).rewrite;
+  await service.applyRewrite({ commentId: first.id, proposalId: proposal.id, replacement: proposal.replacement });
+  const versions = structuredClone(main.messages), unaffected = structuredClone(second);
+  const deleted = await service.deleteComment(first.id);
+  assert.deepEqual(deleted, { id: first.id, proposalIds: [proposal.id] });
+  assert.ok(!store.state.conversations.some(item => item.id === first.id));
+  assert.deepEqual(main.messages, versions); assert.deepEqual(second, unaffected);
+  assert.ok(!service.loaded.has(first.id));
+  const ui = {
+    selected: main.id, comment: first.id, drafts: { [first.id]: 'discard', [second.id]: 'keep' },
+    positions: { [first.id]: 4, [main.id]: 123 }, rewriteDrafts: { [proposal.id]: 'discard candidate', other: 'keep candidate' },
+    panel: 'discussion', panelOpen: true, dark: false, showVersions: {}, viewedVersions: {}
+  };
+  const cleaned = forgetDiscussion(ui, deleted);
+  assert.equal(cleaned.comment, undefined);
+  assert.deepEqual(cleaned.drafts, { [second.id]: 'keep' });
+  assert.deepEqual(cleaned.positions, { [main.id]: 123 });
+  assert.deepEqual(cleaned.rewriteDrafts, { other: 'keep candidate' });
+  assert.equal(ui.drafts[first.id], 'discard');
+  const recovered = new Store(path); await recovered.load();
+  assert.ok(!recovered.state.conversations.some(item => item.id === first.id));
+  assert.deepEqual(recovered.state.conversations.find(item => item.id === main.id).messages, JSON.parse(JSON.stringify(versions)));
+  await assert.rejects(service.send({ id: first.id, text: 'late send', mode: 'read' }), /找不到会话/);
+  await assert.rejects(service.deleteComment(main.id), /只能删除独立讨论/);
+}));
+
+test('deleting a running writer stops only that discussion and releases its lock before another write', async () => withService(async ({ service, workspace }) => {
+  const main = await service.createConversation(workspace.id); await finish(service, main);
+  const first = await paragraphComment(service, main, main.messages.at(-1), 0), second = await paragraphComment(service, main, main.messages.at(-1), 1);
+  await service.send({ id: second.id, text: 'WAIT_READ', mode: 'read' });
+  await service.send({ id: first.id, text: 'WAIT_TOOL', mode: 'write' });
+  const readTurn = second.activeTurn;
+  await waitFor(() => first.tools.some(item => item.output));
+  const thread = first.threadId, turn = first.activeTurn;
+  await service.deleteComment(first.id);
+  assert.ok(!service.busy.has(first.id)); assert.ok(!service.loaded.has(first.id));
+  assert.equal(first.tools.at(-1).status, 'interrupted');
+  assert.equal(second.activeTurn, readTurn);
+  await finish(service, main, 'A new write', 'write');
+  service.notification(service.rpc, { method: 'item/agentMessage/delta', params: { threadId: thread, turnId: turn, itemId: 'late', delta: 'late reply' } });
+  assert.ok(!service.store.state.conversations.some(item => item.id === first.id));
+}));
+
+test('deleting during preparation prevents submission and waits for the prepared thread to be released', async () => withService(async ({ service, store, path, workspace }) => {
+  const main = await service.createConversation(workspace.id); await finish(service, main);
+  const comment = await paragraphComment(service, main, main.messages.at(-1), 0);
+  const save = store.save.bind(store);
+  let release, entered;
+  const held = new Promise(resolve => { release = resolve; }), prepared = new Promise(resolve => { entered = resolve; });
+  store.save = () => {
+    if (comment.threadId && comment.activeTurn === 'preparing') { entered(); return held.then(save); }
+    return save();
+  };
+  const send = service.send({ id: comment.id, text: 'CANCELLED_PREPARATION', mode: 'write' }).catch(error => error.message);
+  await prepared;
+  const deleting = service.deleteComment(comment.id);
+  await assert.rejects(service.send({ id: comment.id, text: 'duplicate', mode: 'read' }), /正在删除/);
+  await assert.rejects(service.deleteComment(comment.id), /正在删除/);
+  await assert.rejects(service.send({ id: main.id, text: 'conflicting writer', mode: 'write' }), /已有修改任务/);
+  release();
+  assert.match(await send, /发送已取消/);
+  await deleting; store.save = save;
+  assert.ok(!service.loaded.has(comment.id));
+  const log = (await readFile(join(path, 'rpc.jsonl'), 'utf8')).trim().split('\n').map(JSON.parse);
+  assert.ok(!log.some(item => item.method === 'turn/start' && item.params.threadId === comment.threadId));
+  assert.ok(log.some(item => item.method === 'thread/unsubscribe' && item.params.threadId === comment.threadId));
+  await finish(service, main, 'write after cancelled preparation', 'write');
+}));
+
+test('failed discussion removal restores its record and permits retry', async () => withService(async ({ service, store, workspace }) => {
+  const main = await service.createConversation(workspace.id); await finish(service, main);
+  const comment = await paragraphComment(service, main, main.messages.at(-1), 0); await finish(service, comment);
+  const save = store.save.bind(store), before = structuredClone(comment);
+  store.save = () => Promise.reject(new Error('injected delete save failure'));
+  try { await assert.rejects(service.deleteComment(comment.id), /delete save failure/); }
+  finally { store.save = save; }
+  assert.deepEqual(store.state.conversations.find(item => item.id === comment.id), before);
+  await finish(service, comment, 'retry discussion');
+  await service.deleteComment(comment.id);
+  assert.ok(!store.state.conversations.some(item => item.id === comment.id));
+}));
+
+test('a failed thread release preserves a discussion and another discussion can continue', async () => withService(async ({ service, workspace }) => {
+  const main = await service.createConversation(workspace.id); await finish(service, main);
+  const first = await paragraphComment(service, main, main.messages.at(-1), 0), second = await paragraphComment(service, main, main.messages.at(-1), 1);
+  await finish(service, first);
+  const rpc = service.loaded.get(first.id), unsubscribe = rpc.unsubscribe.bind(rpc);
+  rpc.unsubscribe = () => Promise.reject(new Error('injected delete release failure'));
+  try { await assert.rejects(service.deleteComment(first.id), /delete release failure/); }
+  finally { rpc.unsubscribe = unsubscribe; }
+  assert.ok(service.store.state.conversations.includes(first));
+  assert.equal(service.loaded.get(first.id), rpc);
+  await finish(service, second);
+  await service.deleteComment(first.id);
+}));
+
+test('a turn not yet active in Codex can still be deleted after waiting for its writer to close', async () => withService(async ({ service, workspace }) => {
+  const main = await service.createConversation(workspace.id); await finish(service, main);
+  const comment = await paragraphComment(service, main, main.messages.at(-1), 0);
+  await service.send({ id: comment.id, text: 'WAIT_START_RACE', mode: 'write' });
+  const rpc = service.loaded.get(comment.id), request = rpc.request.bind(rpc);
+  rpc.request = (method, ...args) => method === 'turn/interrupt'
+    ? Promise.reject(new Error('no active turn to interrupt')) : request(method, ...args);
+  try { await service.deleteComment(comment.id); }
+  finally { rpc.request = request; }
+  assert.equal(comment.activeTurn, undefined);
+  assert.ok(!service.loaded.has(comment.id) && !service.busy.has(comment.id));
+  await finish(service, main, 'write after writer closed', 'write');
+}));
+
+test('two comment rewrites run concurrently and merge into the latest answer without overwriting either paragraph', async () => withService(async ({ service, store, path, workspace }) => {
+  const main = await service.createConversation(workspace.id);
+  await finish(service, main);
+  const original = main.messages.at(-1), originalCopy = structuredClone(original);
+  const first = await paragraphComment(service, main, original, 0), second = await paragraphComment(service, main, original, 1);
+  await Promise.all([
+    service.send({ id: first.id, text: 'New first paragraph, now longer.', mode: 'read' }),
+    service.send({ id: second.id, text: 'New second paragraph.', mode: 'read' })
+  ]);
+  assert.ok(first.activeTurn && second.activeTurn);
+  await assert.rejects(service.send({ id: first.id, text: 'duplicate', mode: 'read' }), /仍在运行/);
+  await waitFor(() => !first.activeTurn && !second.activeTurn);
+  assert.notEqual(first.threadId, second.threadId);
+  const a = first.messages.at(-1).rewrite, b = second.messages.at(-1).rewrite;
+  assert.equal(a.baseAnswerId, original.id); assert.equal(b.baseAnswerId, original.id);
+  const [v2, v3] = await Promise.all([
+    service.applyRewrite({ commentId: first.id, proposalId: a.id, replacement: a.replacement }),
+    service.applyRewrite({ commentId: second.id, proposalId: b.id, replacement: b.replacement })
+  ]);
+  assert.equal(v2.version, 2); assert.equal(v3.version, 3); assert.equal(v3.replaces, v2.id);
+  assert.equal(v3.text, 'New first paragraph, now longer.\n\nNew second paragraph.');
+  assert.deepEqual(original, originalCopy);
+  assert.equal(first.answerId, original.id); assert.equal(second.answerVersion, 1);
+  assert.equal(first.quote, 'First paragraph.');
+  assert.equal(a.appliedAnswerId, v2.id); assert.equal(b.appliedAnswerId, v3.id);
+  await assert.rejects(service.applyRewrite({ commentId: first.id, proposalId: a.id, replacement: 'again' }), /已经应用/);
+  await store.save();
+  const recovered = new Store(path); await recovered.load();
+  assert.equal(latestAnswer(recovered.state.conversations.find(item => item.id === main.id).messages, original).text, v3.text);
+  assert.equal(recovered.state.conversations.find(item => item.id === second.id).messages.at(-1).rewrite.appliedAnswerId, v3.id);
+  const log = (await readFile(join(path, 'rpc.jsonl'), 'utf8')).trim().split('\n').map(JSON.parse);
+  const starts = log.filter(item => item.method === 'turn/start' && item.params.outputSchema);
+  assert.equal(starts.length, 2);
+  assert.equal(starts[0].params.sandboxPolicy.type, 'readOnly');
+  assert.equal(JSON.parse(starts[1].params.input[0].text).rewriteTarget.original, 'Second paragraph.');
+}));
+
+test('overlapping proposals conflict; restoring creates a new version and invalidates outstanding proposals', async () => withService(async ({ service, workspace }) => {
+  const main = await service.createConversation(workspace.id); await finish(service, main);
+  const original = main.messages.at(-1);
+  const first = await paragraphComment(service, main, original, 0), second = await paragraphComment(service, main, original, 0);
+  await Promise.all([finish(service, first, 'A'), finish(service, second, 'B')]);
+  const a = first.messages.at(-1).rewrite, b = second.messages.at(-1).rewrite;
+  const v2 = await service.applyRewrite({ commentId: first.id, proposalId: a.id, replacement: a.replacement });
+  await assert.rejects(service.applyRewrite({ commentId: second.id, proposalId: b.id, replacement: b.replacement }), /已被修改/);
+  assert.equal(b.status, 'conflict'); assert.equal(latestAnswer(main.messages, original).id, v2.id);
+  const v3 = await service.restoreAnswer({ conversationId: main.id, answerId: original.id });
+  assert.equal(v3.version, 3); assert.equal(v3.text, original.text); assert.equal(v3.replaces, v2.id);
+  assert.equal(v3.revision.restoredFrom, original.id);
+  assert.ok(main.messages.includes(v2));
+  await assert.rejects(service.applyRewrite({ commentId: second.id, proposalId: b.id, replacement: 'C' }), /已被修改/);
+}));
+
+test('revisions reach subsequent main and already-synced comment turns while the original reference stays fixed', async () => withService(async ({ service, path, workspace }) => {
+  const main = await service.createConversation(workspace.id); await finish(service, main);
+  const original = main.messages.at(-1), comment = await paragraphComment(service, main, original, 1);
+  await finish(service, comment, 'Changed paragraph');
+  const proposal = comment.messages.at(-1).rewrite;
+  const v2 = await service.applyRewrite({ commentId: comment.id, proposalId: proposal.id, replacement: 'Manually edited candidate' });
+  const context = JSON.parse(commentInput(main, comment, 'Follow up').text);
+  assert.equal(context.mainHistoryDelta.length, 0);
+  assert.equal(context.currentAnswers[0].text, v2.text);
+  assert.equal(context.immutableReference.fullAnswer, original.text);
+  await finish(service, comment, 'Follow up');
+  await finish(service, main, 'Continue using the edited answer');
+  const log = (await readFile(join(path, 'rpc.jsonl'), 'utf8')).trim().split('\n').map(JSON.parse);
+  const input = log.filter(item => item.method === 'turn/start' && item.params.threadId === main.threadId).at(-1).params.input[0].text;
+  assert.equal(JSON.parse(input).currentAnswers[0].text, v2.text);
+  assert.equal(currentAnswers(main)[0].answerId, v2.id);
+}));
+
+test('a failed revision save rolls back the proposal and allows an exact retry', async () => withService(async ({ service, store, workspace }) => {
+  const main = await service.createConversation(workspace.id); await finish(service, main);
+  const original = main.messages.at(-1), comment = await paragraphComment(service, main, original, 0);
+  await finish(service, comment, 'New paragraph');
+  const proposal = comment.messages.at(-1).rewrite, save = store.save.bind(store);
+  store.save = () => Promise.reject(new Error('injected revision save failure'));
+  try { await assert.rejects(service.applyRewrite({ commentId: comment.id, proposalId: proposal.id, replacement: proposal.replacement }), /injected revision/); }
+  finally { store.save = save; }
+  assert.equal(latestAnswer(main.messages, original).id, original.id);
+  assert.equal(proposal.status, 'ready'); assert.equal(proposal.appliedAnswerId, undefined);
+  const v2 = await service.applyRewrite({ commentId: comment.id, proposalId: proposal.id, replacement: proposal.replacement });
+  assert.equal(v2.version, 2); assert.equal(proposal.status, 'applied');
+}));
+
+test('invalid or interrupted structured output cannot be applied and the discussion can retry', async () => withService(async ({ service, workspace }) => {
+  const main = await service.createConversation(workspace.id); await finish(service, main);
+  const comment = await paragraphComment(service, main, main.messages.at(-1), 0);
+  await service.send({ id: comment.id, text: 'INVALID_REWRITE', mode: 'read' });
+  await waitFor(() => !comment.activeTurn);
+  assert.match(comment.error, /未返回有效/); assert.equal(comment.messages.at(-1).rewrite, undefined);
+  await service.send({ id: comment.id, text: 'PARTIAL_RESPONSE', mode: 'read' });
+  await waitFor(() => comment.messages.at(-1)?.text === '已经想好调整方向');
+  await service.interrupt(comment.id); await waitFor(() => !comment.activeTurn);
+  assert.equal(comment.messages.at(-1).rewrite, undefined);
+  assert.equal(comment.messages.at(-1).text, '已经想好调整方向');
+  assert.equal(comment.messages.at(-1).status, 'interrupted');
+  await service.send({ id: comment.id, text: 'INVALID_REPLACEMENT', mode: 'read' });
+  await waitFor(() => !comment.activeTurn);
+  assert.match(comment.error, /未返回有效/);
+  assert.equal(comment.messages.at(-1).rewrite, undefined);
+  await finish(service, comment, 'Valid replacement');
+  assert.equal(comment.messages.at(-1).rewrite.replacement, 'Valid replacement');
+}));
+
+test('regeneration reserves its answer during preparation and an interrupted regeneration permits later adoption', async () => withService(async ({ service, workspace }) => {
+  const main = await service.createConversation(workspace.id); await finish(service, main);
+  const original = main.messages.at(-1), comment = await paragraphComment(service, main, original, 0);
+  await finish(service, comment, 'Changed first paragraph');
+  const proposal = comment.messages.at(-1).rewrite;
+  const pending = service.send({ id: main.id, text: 'WAIT_REGEN', mode: 'read', regenerate: original.id });
+  await assert.rejects(service.applyRewrite({ commentId: comment.id, proposalId: proposal.id, replacement: proposal.replacement }), /正在重新生成/);
+  await pending;
+  await service.interrupt(main.id); await waitFor(() => !main.activeTurn);
+  const v2 = await service.applyRewrite({ commentId: comment.id, proposalId: proposal.id, replacement: proposal.replacement });
+  assert.equal(v2.version, 2);
+  await assert.rejects(service.send({ id: main.id, text: 'old regenerate', mode: 'read', regenerate: original.id }), /当前已完成/);
+}));
+
+test('legacy discussions gain source ranges on startup without changing their immutable references or history', async () => withService(async ({ service, store, path, workspace }) => {
+  const main = await service.createConversation(workspace.id); await finish(service, main);
+  const comment = await paragraphComment(service, main, main.messages.at(-1), 1);
+  await finish(service, comment, 'An existing discussion');
+  delete comment.sourceRange;
+  const before = JSON.parse(JSON.stringify(comment));
+  await store.save();
+  const recovered = new Store(path); await recovered.load();
+  const restored = new Service(recovered);
+  try {
+    await restored.initialize();
+    const migrated = recovered.state.conversations.find(item => item.id === comment.id);
+    assert.equal(commentTarget(recovered.state.conversations.find(item => item.id === main.id), migrated).original, 'Second paragraph.');
+    const { sourceRange, ...unchanged } = migrated;
+    assert.deepEqual(unchanged, before);
+    assert.deepEqual(sourceRange, { start: 18, end: 35 });
+  } finally { await restored.close(); }
+}));
+
+test('ordinary comments stream a readable explanation without a proposal or a manual mode', async () => withService(async ({ service, workspace }) => {
+  const main = await service.createConversation(workspace.id); await finish(service, main);
+  const comment = await paragraphComment(service, main, main.messages.at(-1), 0);
+  const streamed = [];
+  service.on('event', event => {
+    if (event.type === 'snapshot') {
+      const answer = comment.messages.at(-1);
+      if (answer?.role === 'assistant' && answer.status === 'streaming') streamed.push(answer.text);
+    }
+  });
+  await finish(service, comment, 'Explain this');
+  assert.ok(streamed.some(text => text.includes('先理解')));
+  assert.ok(streamed.every(text => !text.includes('"reply":') && !text.includes('"replacement":') && !text.endsWith('\\')));
+  assert.equal(comment.messages.at(-1).text, '这句话的意思是："先理解，再行动"。\n目前无需改写。');
+  assert.equal(comment.messages.at(-1).rewrite, undefined);
+  assert.equal(main.messages.length, 2);
+}));
+
+test('a discussion continues refining its adopted span after another paragraph changes and after restart', async () => withService(async ({ service, store, path, workspace }) => {
+  const main = await service.createConversation(workspace.id); await finish(service, main);
+  const original = main.messages.at(-1);
+  const first = await paragraphComment(service, main, original, 0), second = await paragraphComment(service, main, original, 1);
+  await finish(service, second, 'Changed second paragraph');
+  await service.applyRewrite({ commentId: second.id, proposalId: second.messages.at(-1).rewrite.id, replacement: 'User adopted candidate' });
+  await finish(service, first, 'New first paragraph, longer.');
+  await service.applyRewrite({ commentId: first.id, proposalId: first.messages.at(-1).rewrite.id, replacement: first.messages.at(-1).rewrite.replacement });
+  await store.save();
+  const recovered = new Store(path); await recovered.load();
+  const restoredMain = recovered.state.conversations.find(item => item.id === main.id);
+  const restoredComment = recovered.state.conversations.find(item => item.id === second.id);
+  assert.equal(commentTarget(restoredMain, restoredComment).original, 'User adopted candidate');
+  await finish(service, second, 'Changed second paragraph again');
+  const proposal = second.messages.at(-1).rewrite;
+  assert.equal(proposal.original, 'User adopted candidate');
+  assert.equal(proposal.range.start, 'New first paragraph, longer.\n\n'.length);
+  assert.equal(second.messages.at(-1).text, '建议调整这段，让表达更清楚。');
+  const v4 = await service.applyRewrite({ commentId: second.id, proposalId: proposal.id, replacement: proposal.replacement });
+  assert.equal(v4.version, 4);
+  assert.equal(v4.text, 'New first paragraph, longer.\n\nChanged second paragraph again');
+  assert.equal(second.quote, 'Second paragraph.');
+  assert.equal(second.answerId, original.id);
+}));
+
+test('unmappable or stale references still allow explanations without offering an unsafe replacement', async () => withService(async ({ service, path, workspace }) => {
+  const main = await service.createConversation(workspace.id); await finish(service, main);
+  const original = main.messages.at(-1), comment = await paragraphComment(service, main, original, 0);
+  delete comment.sourceRange;
+  await finish(service, comment, 'Explain this');
+  assert.equal(comment.messages.at(-1).rewrite, undefined);
+  comment.sourceRange = { start: 0, end: 16 };
+  await finish(service, main, 'Regenerate', 'read', { regenerate: original.id });
+  await finish(service, comment, 'Changed stale paragraph');
+  assert.equal(comment.messages.at(-1).rewrite, undefined);
+  const log = (await readFile(join(path, 'rpc.jsonl'), 'utf8')).trim().split('\n').map(JSON.parse);
+  const context = JSON.parse(log.filter(item => item.method === 'turn/start' && item.params.threadId === comment.threadId).at(-1).params.input[0].text);
+  assert.equal(context.rewriteTarget, null);
+  assert.match(context.rewriteUnavailable, /重新生成/);
+  assert.equal(context.immutableReference.fullAnswer, original.text);
+}));
+
+test('source mapping replaces exact repeated text, Markdown wrappers, code and continuous cross-paragraph selections', () => {
+  const source = '# 标题\r\n\r\n重复 **词语** 与 [链接](https://example.com)\r\n\r\n重复 词语\r\n\r\n```js\r\nconst n = 1;\r\n```';
+  const content = mappedBlocks(source, 'a');
+  const selected = (index, start, end) => selectionRange(source, 'a', [{ blockId: `a:${index}`, start, end }]);
+  const repeat = selected(2, 3, 5);
+  assert.equal(source.slice(repeat.start, repeat.end), '词语');
+  assert.ok(repeat.start > source.indexOf('https://'));
+  const bold = selected(1, 3, 5), link = selected(1, 8, 10);
+  assert.equal(source.slice(bold.start, bold.end), '**词语**');
+  assert.equal(source.slice(link.start, link.end), '[链接](https://example.com)');
+  const partial = selected(1, 3, 4);
+  assert.equal(source.slice(partial.start, partial.end), '词');
+  assert.throws(() => selected(1, 4, 7), /跨越/);
+  const code = selected(3, 6, 7);
+  assert.equal(source.slice(code.start, code.end), 'n');
+  const cross = selectionRange(source, 'a', [
+    { blockId: 'a:1', start: 0, end: content[1].text.length },
+    { blockId: 'a:2', start: 0, end: 2 }
+  ]);
+  assert.equal(source.slice(cross.start, cross.end), '重复 **词语** 与 [链接](https://example.com)\r\n\r\n重复');
+  assert.throws(() => selectionRange(source, 'a', [{ blockId: 'a:1', start: 0, end: 1 }, { blockId: 'a:3', start: 0, end: 1 }]), /连续/);
+});
 
 test('RPC streaming, persistent independent comment threads, parent delta sync, and immutable versions', async () => withService(async ({ service, store, path, workspace }) => {
   const main = await service.createConversation(workspace.id);

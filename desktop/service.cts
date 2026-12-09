@@ -7,15 +7,17 @@ import { isAbsolute, join } from 'node:path';
 import { CodexRPC, type RpcMessage } from './rpc.cjs';
 import { codexEnvironment } from './environment.cjs';
 import { Store } from './store.cjs';
-import { commentInput, readOnlyOverrides } from './context.cjs';
-import type { CommentInput, Conversation, DesktopEvent, Mode, PendingRequest, RequestReply, Runtime, SendInput, Tool } from '../shared/models.js';
+import { commentInput, mainInput, readOnlyOverrides } from './context.cjs';
+import { commentReply, commentSchema, parseCommentResponse } from './comment-response.cjs';
+import { answerRoot, answerVersions, commentTarget, latestAnswer, rebaseTarget } from '../shared/revisions.cjs';
+import type { CommentInput, Conversation, DeletedComment, DesktopEvent, Message, Mode, PendingRequest, RequestReply, RewriteTarget, Runtime, SendInput, Tool } from '../shared/models.js';
 
 const exec = promisify(execFile);
 const policy = (mode: Mode, cwd: string) => mode === 'read'
   ? { type: 'readOnly', networkAccess: false }
   : { type: 'workspaceWrite', writableRoots: [cwd], networkAccess: false, excludeTmpdirEnvVar: true, excludeSlashTmp: true };
 const truncate = (text: string) => text.length > 1000000 ? `${text.slice(0, 1000000)}\n[输出超过 1 MB，已截断]` : text;
-type TurnTask = { rpc?: CodexRPC; turnId?: string; userId?: string; syncedTurnIds?: string[] };
+type TurnTask = { rpc?: CodexRPC; turnId?: string; userId?: string; syncedTurnIds?: string[]; rewrite?: RewriteTarget; regenerate?: string; responses?: Map<string, string>; prepared: Promise<void> };
 
 export class Service extends EventEmitter {
   runtime: Runtime = { status: 'disconnected', version: '', account: '', models: [] };
@@ -25,6 +27,8 @@ export class Service extends EventEmitter {
   private loaded = new Map<string, CodexRPC>();
   private busy = new Map<string, TurnTask>();
   private writing = new Set<string>();
+  private deleting = new Set<string>();
+  private revisionTail: Promise<unknown> = Promise.resolve();
   private timer?: NodeJS.Timeout;
   private config: Record<string, any> = {};
   private executable = '';
@@ -116,6 +120,14 @@ export class Service extends EventEmitter {
     await this.store.save(); this.publish(); return workspace;
   }
   async initialize() {
+    const { selectionRange } = await import('../shared/markdown.js');
+    for (const comment of this.store.state.conversations.filter(item => item.kind === 'comment' && !item.sourceRange)) {
+      const answer = this.store.state.conversations.find(item => item.id === comment.parentId)?.messages.find(item => item.id === comment.answerId);
+      if (answer) {
+        try { comment.sourceRange = selectionRange(answer.text, answer.id, comment.anchors); }
+        catch { /* Existing discussions remain usable even when a partial format cannot be edited. */ }
+      }
+    }
     if (!this.store.state.conversations.some(item => item.kind === 'main')) await this.createConversation();
   }
   async createConversation(workspaceId?: string) {
@@ -142,14 +154,115 @@ export class Service extends EventEmitter {
     const answer = parent.messages.find(item => item.id === input.answerId && item.role === 'assistant');
     if (parent.kind !== 'main' || !answer || answer.status !== 'completed') throw new Error('请在已完成的回答上创建讨论');
     if (!input.quote?.trim() || !input.anchors.length) throw new Error('请先选中原文');
+    const { selectionRange } = await import('../shared/markdown.js');
+    let sourceRange;
+    try { sourceRange = selectionRange(answer.text, answer.id, input.anchors); }
+    catch { /* Discussion supports all selections; rewrite requires an exact Markdown interval. */ }
     const conversation: Conversation = {
       id: randomUUID(), workspaceId: parent.workspaceId, title: input.quote.slice(0, 30),
       kind: 'comment', parentId: parent.id, quote: input.quote, answerId: answer.id,
       answerVersion: answer.version, anchors: input.anchors, resolved: false, syncedTurnIds: [],
-      messages: [], tools: [], diff: '', mode: 'read', createdAt: Date.now()
+      messages: [], tools: [], diff: '', mode: 'read', createdAt: Date.now(), sourceRange
     };
     this.store.state.conversations.push(conversation);
     await this.store.save(); this.publish(); return conversation;
+  }
+  async deleteComment(id: string): Promise<DeletedComment> {
+    const comment = this.conversation(id);
+    if (comment.kind !== 'comment') throw new Error('只能删除独立讨论');
+    if (this.deleting.has(id)) throw new Error('这条讨论正在删除');
+    this.deleting.add(id);
+    try {
+      const task = this.busy.get(id);
+      // Preparation checks the deletion flag before it can submit another turn.
+      if (task && !task.turnId) await task.prepared;
+      if (comment.activeTurn && comment.activeTurn !== 'preparing') {
+        try { await this.interrupt(id); }
+        catch (error) {
+          // Codex can acknowledge a turn before its actor starts, or finish it before interrupt arrives.
+          // Releasing the writer below still waits for thread/closed in this case.
+          if (!(error instanceof Error) || error.message !== 'no active turn to interrupt') throw error;
+        }
+      }
+      const owner = this.loaded.get(id);
+      if (owner && comment.threadId) {
+        await owner.unsubscribe(comment.threadId);
+        if (this.loaded.get(id) === owner) this.loaded.delete(id);
+      }
+      if (this.busy.has(id)) this.end(comment, 'interrupted');
+      return await this.revise(async () => {
+        const conversations = this.store.state.conversations;
+        const index = conversations.indexOf(comment);
+        const deleted = { id, proposalIds: comment.messages.flatMap(message => message.rewrite ? [message.rewrite.id] : []) };
+        conversations.splice(index, 1);
+        try { await this.store.save(); }
+        catch (error) { conversations.splice(index, 0, comment); this.publish(); throw error; }
+        this.publish(); return deleted;
+      });
+    } finally { this.deleting.delete(id); }
+  }
+  private revise<T>(operation: () => Promise<T>) {
+    const result = this.revisionTail.then(operation);
+    this.revisionTail = result.catch(() => {});
+    return result;
+  }
+  async applyRewrite(input: { commentId: string; proposalId: string; replacement: string }) {
+    return this.revise(async () => {
+      const comment = this.conversation(input.commentId);
+      if (this.deleting.has(comment.id)) throw new Error('这条讨论正在删除');
+      const parent = this.conversation(comment.parentId!);
+      const proposal = comment.messages.find(item => item.rewrite?.id === input.proposalId)?.rewrite;
+      if (comment.kind !== 'comment' || !proposal) throw new Error('找不到改写建议');
+      if (proposal.status === 'applied') throw new Error('这条改写已经应用');
+      if (typeof input.replacement !== 'string' || input.replacement.length > 1000000) throw new Error('改写文字无效或超过 1 MB');
+      let target;
+      try { target = rebaseTarget(parent.messages, proposal); }
+      catch (error: any) {
+        proposal.status = 'conflict'; proposal.error = error.message;
+        await this.store.save(); this.publish();
+        throw error;
+      }
+      if (input.replacement === target.original) throw new Error('改写内容与原文相同');
+      const base = parent.messages.find(item => item.id === target.baseAnswerId)!;
+      const regenerating = parent.messages.find(item => item.id === this.busy.get(parent.id)?.regenerate);
+      if (regenerating && answerRoot(parent.messages, regenerating).id === answerRoot(parent.messages, base).id) throw new Error('这条回答正在重新生成，请完成后再应用改写');
+      const message: Message = {
+        id: randomUUID(), role: 'assistant', turnId: base.turnId, status: 'completed',
+        createdAt: Date.now(), version: Math.max(...answerVersions(parent.messages, base).map(item => item.version)) + 1,
+        replaces: base.id, text: base.text.slice(0, target.range.start) + input.replacement + base.text.slice(target.range.end),
+        revision: { kind: 'rewrite', patch: { ...target.range, replacement: input.replacement }, commentId: comment.id, proposalId: proposal.id }
+      };
+      const previous = { ...proposal };
+      parent.messages.push(message);
+      Object.assign(proposal, { status: 'applied', appliedAnswerId: message.id, replacement: input.replacement, error: undefined });
+      try { await this.store.save(); }
+      catch (error) {
+        parent.messages.splice(parent.messages.indexOf(message), 1);
+        Object.assign(proposal, previous); proposal.appliedAnswerId = previous.appliedAnswerId;
+        this.publish(); throw error;
+      }
+      this.publish(); return message;
+    });
+  }
+  async restoreAnswer(input: { conversationId: string; answerId: string }) {
+    return this.revise(async () => {
+      const parent = this.conversation(input.conversationId);
+      const original = parent.messages.find(item => item.id === input.answerId && item.role === 'assistant' && item.status === 'completed');
+      if (parent.kind !== 'main' || !original) throw new Error('找不到回答版本');
+      if (parent.activeTurn) throw new Error('请先等待主对话任务结束再恢复版本');
+      const latest = latestAnswer(parent.messages, original);
+      if (latest.id === original.id) throw new Error('这已经是最新版本');
+      const message: Message = {
+        id: randomUUID(), role: 'assistant', turnId: latest.turnId, status: 'completed', createdAt: Date.now(),
+        version: Math.max(...answerVersions(parent.messages, original).map(item => item.version)) + 1,
+        replaces: latest.id, text: original.text,
+        revision: { kind: 'restore', restoredFrom: original.id, patch: { start: 0, end: latest.text.length, replacement: original.text } }
+      };
+      parent.messages.push(message);
+      try { await this.store.save(); }
+      catch (error) { parent.messages.splice(parent.messages.indexOf(message), 1); this.publish(); throw error; }
+      this.publish(); return message;
+    });
   }
   private async connection(mode: Mode) {
     if (this.runtime.status !== 'ready') throw new Error('请先连接本机 Codex');
@@ -191,14 +304,26 @@ export class Service extends EventEmitter {
   }
   async send(input: SendInput) {
     const conversation = this.conversation(input.id);
+    if (this.deleting.has(input.id)) throw new Error('这条讨论正在删除');
     if (!input.text?.trim() && !input.images?.length) throw new Error('请输入问题');
     if (this.busy.has(input.id) || conversation.activeTurn) throw new Error('这个会话仍在运行');
     if (input.mode !== 'read' && input.mode !== 'write') throw new Error('权限模式无效');
+    const regenerate = input.regenerate ? conversation.messages.find(item => item.id === input.regenerate) : undefined;
+    if (input.regenerate && (conversation.kind !== 'main' || !regenerate || regenerate.role !== 'assistant' ||
+      regenerate.status !== 'completed' || latestAnswer(conversation.messages, regenerate).id !== regenerate.id)) throw new Error('只能重新生成当前已完成的主对话回答');
     if (input.mode === 'write' && this.writing.has(conversation.workspaceId)) throw new Error('这个工作目录已有修改任务，请等待完成');
     // Snapshot is captured before the first await, including when the parent is generating.
-    const context = conversation.kind === 'comment'
-      ? commentInput(this.conversation(conversation.parentId!), conversation, input.text.trim()) : undefined;
-    const task: TurnTask = { syncedTurnIds: context?.turnIds };
+    const parent = conversation.kind === 'comment' ? this.conversation(conversation.parentId!) : undefined;
+    let rewrite: RewriteTarget | undefined, unavailable: string | undefined;
+    if (parent) {
+      try { rewrite = commentTarget(parent, conversation); }
+      catch (error: any) { unavailable = error.message; }
+    }
+    const context = parent ? commentInput(parent, conversation, input.text.trim(), rewrite, unavailable) : undefined;
+    const textInput = context?.text ?? mainInput(conversation, input.text.trim());
+    let finishPreparation!: () => void;
+    const prepared = new Promise<void>(resolve => { finishPreparation = resolve; });
+    const task: TurnTask = { syncedTurnIds: context?.turnIds, rewrite, regenerate: input.regenerate, responses: parent ? new Map() : undefined, prepared };
     this.busy.set(input.id, task);
     if (input.mode === 'write') this.writing.add(conversation.workspaceId);
     conversation.mode = input.mode; conversation.error = undefined; conversation.activeTurn = 'preparing';
@@ -207,11 +332,12 @@ export class Service extends EventEmitter {
     try {
       const rpc = await this.connection(input.mode);
       if (this.busy.get(input.id) !== task || !rpc.ready) throw new Error('Codex 连接已关闭');
+      if (this.deleting.has(input.id)) throw new Error('讨论正在删除，本次发送已取消');
       task.rpc = rpc;
       await this.ensureThread(conversation, rpc, input.mode);
       if (this.busy.get(input.id) !== task || !rpc.ready) throw new Error('Codex 连接已关闭');
-      const replaced = input.regenerate ? conversation.messages.find(message => message.id === input.regenerate) : undefined;
-      if (input.regenerate && (conversation.kind !== 'main' || !replaced || replaced.role !== 'assistant' || replaced.status !== 'completed')) throw new Error('只能重新生成已完成的主对话回答');
+      if (this.deleting.has(input.id)) throw new Error('讨论正在删除，本次发送已取消');
+      const replaced = regenerate;
       userId = randomUUID();
       task.userId = userId;
       conversation.messages.push({
@@ -220,12 +346,13 @@ export class Service extends EventEmitter {
       });
       if (conversation.messages.filter(item => item.role === 'user').length === 1) conversation.title = input.text.trim().slice(0, 32) || '图片讨论';
       this.publish(true);
-      const requestInput: any[] = [{ type: 'text', text: context?.text ?? input.text.trim(), text_elements: [] }];
+      const requestInput: any[] = [{ type: 'text', text: textInput, text_elements: [] }];
       for (const path of input.images ?? []) {
         if (!isAbsolute(path) || !(await stat(path)).isFile()) throw new Error('图片文件不存在');
         requestInput.push({ type: 'localImage', path });
       }
       if (this.busy.get(input.id) !== task || !rpc.ready) throw new Error('Codex 连接已关闭');
+      if (this.deleting.has(input.id)) throw new Error('讨论正在删除，本次发送已取消');
       // Metadata is kept locally; protocol output is rendered without fabricated replies.
       if (replaced) (conversation as any)._regenerate = { id: replaced.id, version: replaced.version + 1 };
       const result = await rpc.request('turn/start', {
@@ -233,6 +360,7 @@ export class Service extends EventEmitter {
         clientUserMessageId: userId, model: this.store.state.preferences.model || null,
         effort: this.store.state.preferences.effort || null,
         approvalPolicy: input.mode === 'read' ? 'never' : 'on-request',
+        ...(parent ? { outputSchema: commentSchema } : {}),
         sandboxPolicy: policy(input.mode, this.workspace(conversation.workspaceId).path)
       });
       if (this.busy.get(input.id) !== task || !this.acceptTurn(conversation, task, result.turn.id)) return;
@@ -248,7 +376,7 @@ export class Service extends EventEmitter {
         this.end(conversation, 'failed', error.message);
       }
       throw error;
-    }
+    } finally { finishPreparation(); }
   }
   private acceptTurn(conversation: Conversation, task: TurnTask, turnId: string) {
     if (!task.userId) return false;
@@ -263,7 +391,19 @@ export class Service extends EventEmitter {
     return true;
   }
   private end(conversation: Conversation, status: 'completed' | 'interrupted' | 'failed', error?: string) {
+    const task = this.busy.get(conversation.id);
     for (const message of conversation.messages) if (message.status === 'streaming') message.status = status;
+    if (status === 'completed' && task?.responses) {
+      const answer = conversation.messages.filter(item => item.role === 'assistant' && item.turnId === task.turnId).at(-1);
+      try {
+        if (!answer) throw new Error('Missing response');
+        const data = parseCommentResponse(task.responses.get(answer.id) ?? '');
+        answer.text = data.reply;
+        if (data.replacement !== null && task.rewrite && data.replacement !== task.rewrite.original) {
+          answer.rewrite = { ...task.rewrite, id: randomUUID(), replacement: data.replacement, status: 'ready' };
+        }
+      } catch { error = 'AI 未返回有效的讨论回复，请重试'; }
+    }
     for (const tool of conversation.tools) if (tool.status === 'running' || tool.status === 'inProgress') tool.status = status;
     conversation.error = error; delete conversation.activeTurn; delete (conversation as any)._regenerate;
     this.busy.delete(conversation.id);
@@ -302,7 +442,10 @@ export class Service extends EventEmitter {
         item = { id: params.itemId, role: 'assistant', text: '', status: 'streaming', turnId, createdAt: Date.now(), version: regeneration?.version ?? 1, replaces: regeneration?.id };
         conversation.messages.push(item);
       }
-      item.text += params.delta;
+      if (task?.responses) {
+        const raw = (task.responses.get(item.id) ?? '') + params.delta;
+        task.responses.set(item.id, raw); item.text = commentReply(raw);
+      } else item.text += params.delta;
     } else if (message.method === 'item/started' || message.method === 'item/completed') {
       const item = params.item;
       if (!item) return;
@@ -310,10 +453,13 @@ export class Service extends EventEmitter {
         let existing = conversation.messages.find(message => message.id === item.id);
         if (!existing) {
           const regeneration = (conversation as any)._regenerate;
-          existing = { id: item.id, role: 'assistant', text: item.text ?? '', turnId, status: 'streaming', createdAt: Date.now(), version: regeneration?.version ?? 1, replaces: regeneration?.id };
+          existing = { id: item.id, role: 'assistant', text: '', turnId, status: 'streaming', createdAt: Date.now(), version: regeneration?.version ?? 1, replaces: regeneration?.id };
           conversation.messages.push(existing);
         }
-        if (typeof item.text === 'string') existing.text = item.text;
+        if (typeof item.text === 'string') {
+          if (task?.responses) { task.responses.set(item.id, item.text); existing.text = commentReply(item.text); }
+          else existing.text = item.text;
+        }
         // Item completion is not turn completion; the model may still be running tools.
       } else if (item.type !== 'userMessage' && item.type !== 'reasoning') {
         let tool = conversation.tools.find(tool => tool.id === item.id);
@@ -386,10 +532,14 @@ export class Service extends EventEmitter {
     const conversation = this.conversation(id);
     const rpc = this.loaded.get(id);
     if (!rpc || !conversation.activeTurn || conversation.activeTurn === 'preparing') throw new Error('任务正在准备，请稍后停止');
+    const turnId = conversation.activeTurn;
     for (const [requestId, pending] of this.pending) if (pending.view.conversationId === id) await this.reply({ id: requestId, accept: false });
-    await rpc.request('turn/interrupt', { threadId: conversation.threadId, turnId: conversation.activeTurn });
+    if (conversation.activeTurn === turnId) await rpc.request('turn/interrupt', { threadId: conversation.threadId, turnId });
   }
-  async resolve(id: string, resolved: boolean) { this.conversation(id).resolved = resolved; await this.store.save(); this.publish(); }
+  async resolve(id: string, resolved: boolean) {
+    if (this.deleting.has(id)) throw new Error('这条讨论正在删除');
+    this.conversation(id).resolved = resolved; await this.store.save(); this.publish();
+  }
   async preferences(input: Partial<Store['state']['preferences']>) {
     for (const key of ['model', 'effort', 'codexPath'] as const) if (typeof input[key] === 'string') this.store.state.preferences[key] = input[key]!;
     await this.store.save(); this.publish();
@@ -443,6 +593,7 @@ export class Service extends EventEmitter {
   async close() {
     clearTimeout(this.timer);
     this.rpc.stop(); this.readRPC.stop();
+    await this.revisionTail;
     await this.store.save(); await this.store.flush();
   }
 }

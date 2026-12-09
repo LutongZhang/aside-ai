@@ -116,6 +116,32 @@ createInterface({ input: process.stdin }).on('line', line => {
       send({ method: 'item/commandExecution/outputDelta', params: { threadId, turnId, itemId: 'command-' + turnId, delta: 'partial output\n' } });
     }
     if (task.includes('WAIT')) return;
+    if (params.outputSchema) {
+      const context = JSON.parse(task);
+      if (context.task === 'PARTIAL_RESPONSE') {
+        send({ method: 'item/agentMessage/delta', params: { threadId, turnId, itemId, delta: '{"reply":"已经想好调整方向","replacement":"未完成' } });
+        return;
+      }
+      const suggests = /^(New |Changed |Valid replacement|A$|B$|改成|再改|这段)/.test(context.task);
+      const replyText = suggests ? '建议调整这段，让表达更清楚。' : '这句话的意思是："先理解，再行动"。\n目前无需改写。';
+      const candidate = context.task === '这段太生硬了，能自然一点吗？' ? '各位朋友，很高兴今天能和大家聊聊：怎样把一个小小的想法，变成真正有用的改变。'
+        : context.task === '再改得简短一点' ? '朋友们，今天我们聊聊：怎样让一个小想法，带来真正的改变。' : context.task;
+      const replacement = suggests && context.rewriteTarget ? candidate : null;
+      const text = context.task === 'INVALID_REWRITE' ? 'This is not a structured rewrite.'
+        : context.task === 'INVALID_REPLACEMENT' ? JSON.stringify({ reply: '无效的建议', replacement: 42 })
+          : JSON.stringify({ reply: replyText, replacement });
+      setTimeout(() => {
+        // The reply can stream before the optional candidate is ready, including split JSON escapes.
+        const split = Math.min(text.length, text.indexOf('\\n') + 1 || 20);
+        send({ method: 'item/agentMessage/delta', params: { threadId, turnId, itemId, delta: text.slice(0, split) } });
+        setTimeout(() => {
+          send({ method: 'item/agentMessage/delta', params: { threadId, turnId, itemId, delta: text.slice(split) } });
+          send({ method: 'item/completed', params: { threadId, turnId, item: { type: 'agentMessage', id: itemId, text } } });
+          send({ method: 'turn/completed', params: { threadId, turn: { id: turnId, status: 'completed' } } });
+        }, 25);
+      }, 60);
+      return;
+    }
     if (task.includes('APPROVAL')) {
       send({ id: `approval-${turnId}`, method: 'item/commandExecution/requestApproval', params: { threadId, turnId, itemId: 'cmd', command: 'touch test.txt', reason: 'test approval' } });
       return;

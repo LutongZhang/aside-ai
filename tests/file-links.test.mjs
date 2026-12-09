@@ -19,7 +19,7 @@ async function rendererModule(path, replacements = {}) {
 }
 const linksURL = await rendererModule('src/links.ts');
 const { linkTarget } = await import(linksURL);
-const { blocks } = await import(await rendererModule('src/blocks.ts', { marked: import.meta.resolve('marked') }));
+const { blocks } = await import('../dist-desktop/shared/markdown.js');
 const { AnnotatedText } = await import(await rendererModule('src/AnnotatedText.tsx', {
   react: import.meta.resolve('react'), './links': linksURL
 }));
@@ -28,7 +28,8 @@ test('the reported PPT Markdown renders a clickable link without changing visibl
   const href = '/Users/bytedance/Library/Application Support/Aside/chat-workspace/Transaction-Isolation-and-MVCC.pptx';
   const label = '下载《事务隔离与 MVCC》PPT';
   const [block] = blocks(`[${label}](<${href}>)`, 'answer');
-  assert.deepEqual(block, { id: 'answer:0', kind: 'paragraph', text: label, links: [{ start: 0, end: label.length, href }] });
+  const { id, kind, text, links } = block;
+  assert.deepEqual({ id, kind, text, links }, { id: 'answer:0', kind: 'paragraph', text: label, links: [{ start: 0, end: label.length, href }] });
   const html = renderToStaticMarkup(AnnotatedText({ block, threads: [], activeId: null, onOpen() {}, onLink() {} }));
   assert.match(html, /<a class="answer-link"/);
   assert.ok(html.includes(`href="${href}"`));
@@ -36,6 +37,8 @@ test('the reported PPT Markdown renders a clickable link without changing visibl
 });
 
 test('links keep their text offsets in headings, lists, tables and callouts; code stays literal', () => {
+  assert.equal(blocks('> # **标题**', 'legacy')[0].text, '标题');
+  assert.equal(blocks('1. ## **标题**', 'legacy')[0].text, '1. 标题');
   const markdown = [
     '# 标题 [链接](https://example.com)',
     '1. 前 [**下载**](./deck.pptx)\n2. 后',
