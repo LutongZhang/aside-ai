@@ -4,7 +4,7 @@ import { AnnotatedText } from './AnnotatedText';
 import { RewriteCard } from './RewriteCard';
 import { blocks } from './blocks';
 import { answerRoot, answerVersions, latestAnswer } from '../shared/revisions.cjs';
-import { forgetDiscussion } from '../shared/discussions';
+import { forgetConversation, forgetDiscussion } from '../shared/discussions';
 import { commentAnchors } from '../shared/annotations';
 import { captureReading, restoreReading, type ReadingAnchor } from './reading';
 import { linkTarget } from './links';
@@ -66,7 +66,11 @@ export function App() {
       if (event.type === 'snapshot') {
         const stamp = event.snapshot.state.conversations.filter(item => item.kind === 'main')
           .flatMap(item => item.messages.filter(message => message.replaces && message.status === 'completed').map(message => message.id)).join(',');
-        if (stamp !== revisionStamp.current) { rememberReading(); revisionStamp.current = stamp; }
+        if (stamp !== revisionStamp.current) {
+          if (event.snapshot.state.conversations.some(item => item.id === mainRef.current?.id)) rememberReading();
+          else readingAnchor.current = undefined;
+          revisionStamp.current = stamp;
+        }
         setSnapshot(event.snapshot);
       }
       if (event.type === 'notice') setNotice(event.text);
@@ -83,8 +87,9 @@ export function App() {
     if (deleteTarget) document.querySelector<HTMLButtonElement>('.delete-modal .settings-actions button')?.focus({ preventScroll: true });
   }, [deleteTarget?.id]);
   useLayoutEffect(() => {
+    readingAnchor.current = undefined;
     if (reader.current) reader.current.scrollTop = positions.current[main?.id ?? ''] ?? 0;
-    setSelection(null); setFileDirectory(''); setFileView(null);
+    setSelection(null); setLocateTarget(null); setFileDirectory(''); setFileView(null); setMainMode('read');
   }, [main?.id]);
   useLayoutEffect(() => {
     if (readingAnchor.current && reader.current) {
@@ -252,18 +257,27 @@ export function App() {
     const updated = await api.applyRewrite({ commentId: comment.id, proposalId: proposal.id, replacement: ui.rewriteDrafts[proposal.id] ?? proposal.replacement });
     viewAnswer(updated); setHighlightAnswer(updated.id); setNotice(`已应用到 v${updated.version}，旧版本与讨论已保留`);
   }
-  async function deleteDiscussion() {
+  async function deleteSession() {
     if (!api || !deleteTarget || deleting) return;
-    const comment = deleteTarget;
+    const target = deleteTarget;
+    const family = state.conversations.filter(item => item.id === target.id || item.parentId === target.id);
     setDeleting(true);
     try {
-      const deleted = await api.deleteComment(comment.id);
-      const next = forgetDiscussion({ ...uiRef.current, positions: positions.current }, deleted);
+      const current = target.kind === 'main';
+      let next: UIState;
+      if (current) {
+        const deleted = await api.deleteConversation(target.id);
+        next = forgetConversation({ ...uiRef.current, positions: positions.current }, deleted);
+      } else {
+        const deleted = await api.deleteComment(target.id);
+        next = forgetDiscussion({ ...uiRef.current, positions: positions.current }, deleted);
+      }
       positions.current = next.positions; uiRef.current = next;
       saveUI(next); setUI(next);
-      setImages(previous => { const next = { ...previous }; delete next[comment.id]; return next; });
-      if (toolDrawer?.tools.some(tool => comment.tools.some(item => item.id === tool.id))) setToolDrawer(null);
-      setDeleteTarget(null); setNotice('讨论及原文标记已删除，正文版本已保留');
+      setImages(previous => { const next = { ...previous }; for (const item of family) delete next[item.id]; return next; });
+      if (toolDrawer?.tools.some(tool => family.some(item => item.tools.some(record => record.id === tool.id)))) setToolDrawer(null);
+      if (target.id === mainRef.current?.id) { readingAnchor.current = undefined; setSelection(null); setLocateTarget(null); setMainMode('read'); }
+      setDeleteTarget(null); setNotice(current ? '会话、批注、历史版本和草稿已删除' : '讨论及原文标记已删除，正文版本已保留');
     } catch (error: any) { setNotice(error.message.replace(/^Error invoking remote method '[^']+': (Error: )?/, '')); }
     finally { setDeleting(false); }
   }
@@ -376,9 +390,9 @@ export function App() {
           <div className="workspace-label"><Icon name={item.kind === 'chat' ? 'chat' : 'folder'} size={14} /><span title={item.kind === 'chat' ? '直接开始对话，无需选择文件夹' : item.path}>{item.name}</span><button title={item.kind === 'chat' ? '新建普通对话' : '在这个目录新建对话'} onClick={() => void newConversation(item)}><Icon name="plus" size={13} /></button></div>
           {mains.filter(conversation => conversation.workspaceId === item.id && conversation.title.toLowerCase().includes(search.toLowerCase())).map(conversation => {
             const count = state.conversations.filter(comment => comment.parentId === conversation.id).length;
-            return <button key={conversation.id} className={`session ${main?.id === conversation.id ? 'selected' : ''}`} onClick={() => selectMain(conversation.id)}>
+            return <div key={conversation.id} className={`session-row ${main?.id === conversation.id ? 'selected' : ''}`}><button className="session" onClick={() => selectMain(conversation.id)}>
               <Icon name="chat" size={14} /><span>{conversation.title}</span>{conversation.activeTurn ? <span className="status-dot" /> : count > 0 ? <em>{count}</em> : null}
-            </button>;
+            </button><button className="delete-session" title="删除会话" aria-label={`删除会话：${conversation.title}`} disabled={deleting} onClick={() => setDeleteTarget(conversation)}><Icon name="trash" size={14} /></button></div>;
           })}
         </div>)}
         {!state.workspaces.length && <div className="sidebar-empty">从一个问题开始，<br />也可以添加工作目录。</div>}
@@ -460,9 +474,9 @@ export function App() {
     </div>
     {selection && <div className="selection-menu" style={{ left: selection.x, top: selection.y }} onMouseDown={event => event.preventDefault()}><button onClick={() => void createComment()}><Icon name="chat" size={14} /> 问 AI</button><button onClick={() => void createComment('解释一下这段话，结合主对话上下文')}>解释一下</button></div>}
     {notice && <div className="toast" role="status">{notice}<button title="关闭提示" onClick={() => setNotice('')}><Icon name="close" size={13} /></button></div>}
-    {deleteTarget && <div className="modal-backdrop" onMouseDown={event => { if (event.target === event.currentTarget && !deleting) setDeleteTarget(null); }}><section className="delete-modal" role="dialog" aria-modal="true" aria-label="删除独立讨论" onKeyDown={event => { if (event.key === 'Escape' && !deleting) { event.stopPropagation(); setDeleteTarget(null); } }}>
-      <h2>删除这条讨论？</h2><p>讨论记录、草稿和原文标记会一并删除。已经应用的正文改写和历史版本会保留。</p>
-      <blockquote>{deleteTarget.quote}</blockquote><div className="settings-actions"><button disabled={deleting} onClick={() => setDeleteTarget(null)}>取消</button><button className="primary" disabled={deleting} onClick={() => void deleteDiscussion()}>{deleting ? '正在删除…' : '删除'}</button></div>
+    {deleteTarget && <div className="modal-backdrop" onMouseDown={event => { if (event.target === event.currentTarget && !deleting) setDeleteTarget(null); }}><section className="delete-modal" role="dialog" aria-modal="true" aria-label={deleteTarget.kind === 'main' ? '删除会话' : '删除独立讨论'} onKeyDown={event => { if (event.key === 'Escape' && !deleting) { event.stopPropagation(); setDeleteTarget(null); } }}>
+      <h2>{deleteTarget.kind === 'main' ? '删除这个会话？' : '删除这条讨论？'}</h2><p>{deleteTarget.kind === 'main' ? '会话记录、全部批注、历史版本和草稿会一并删除，无法撤销。运行中的任务会先停止，工作目录里的文件会保留。' : '讨论记录、草稿和原文标记会一并删除。已经应用的正文改写和历史版本会保留。'}</p>
+      <blockquote>{deleteTarget.kind === 'main' ? deleteTarget.title : deleteTarget.quote}</blockquote><div className="settings-actions"><button disabled={deleting} onClick={() => setDeleteTarget(null)}>取消</button><button className="primary" disabled={deleting} onClick={() => void deleteSession()}>{deleting ? '正在删除…' : '删除'}</button></div>
     </section></div>}
     {runtime.status === 'error' && !settings && <button className="connection-banner" onClick={() => { setPathDraft(state.preferences.codexPath); setSettings(true); }}><Icon name="warning" size={14} /> Codex 连接失败 · 查看详情</button>}
     {settings && <div className="modal-backdrop" onMouseDown={event => event.target === event.currentTarget && setSettings(false)}><section className="settings-modal" role="dialog" aria-label="Aside 设置"><div className="modal-title"><h2>Aside 设置</h2><button title="关闭设置" onClick={() => setSettings(false)}><Icon name="close" size={17} /></button></div><label>Codex 可执行文件<input value={pathDraft} onChange={event => setPathDraft(event.target.value)} placeholder="/opt/homebrew/bin/codex" /></label><p>沿用本机 Codex 登录与配置。模型和工具由 Codex 提供。</p><div className="runtime-detail"><span>{runtime.version || '未连接'}</span><span>{runtime.account || '尚未读取登录状态'}</span></div>{runtime.error && <pre className="settings-error">{runtime.error}</pre>}<div className="settings-actions"><button className="primary" disabled={!api || runtime.status === 'connecting'} onClick={() => api && void run(async () => { await api.preferences({ codexPath: pathDraft }); await api.connect(pathDraft); })}>连接 Codex</button><button disabled={!api} onClick={() => api && void run(() => api.login())}>登录 ChatGPT</button></div><div className="appearance-setting"><span>深色外观</span><button aria-label="切换深色外观" className={`toggle ${ui.dark ? 'on' : ''}`} onClick={() => setUI(previous => ({ ...previous, dark: !previous.dark }))}><span /></button></div><div className="settings-footnote">讨论默认只读；执行模式允许修改工作目录。<br />每次发送同步主对话的已完成内容，引用原文保留版本。</div></section></div>}

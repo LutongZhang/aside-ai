@@ -15,6 +15,7 @@ const api: DesktopAPI = {
   createConversation: id => invoke('createConversation', id),
   createComment: input => invoke('createComment', input),
   deleteComment: id => invoke('deleteComment', id),
+  deleteConversation: id => invoke('deleteConversation', id),
   send: input => invoke('send', input),
   applyRewrite: input => invoke('applyRewrite', input),
   restoreAnswer: input => invoke('restoreAnswer', input),

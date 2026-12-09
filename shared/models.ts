@@ -52,6 +52,7 @@ export type Snapshot = { state: State; runtime: Runtime; pending: PendingRequest
 export type SendInput = { id: string; text: string; mode: Mode; images?: string[]; regenerate?: string };
 export type CommentInput = { parentId: string; answerId: string; quote: string; anchors: Anchor[] };
 export type DeletedComment = { id: string; proposalIds: string[] };
+export type DeletedConversation = DeletedComment & { conversationIds: string[]; messageIds: string[] };
 export type UIState = {
   selected?: string; comment?: string; drafts: Record<string, string>;
   positions: Record<string, number>; panel: 'discussion' | 'files' | 'diff';
@@ -68,6 +69,7 @@ export type DesktopAPI = {
   createConversation(workspaceId?: string): Promise<Conversation>;
   createComment(input: CommentInput): Promise<Conversation>;
   deleteComment(id: string): Promise<DeletedComment>;
+  deleteConversation(id: string): Promise<DeletedConversation>;
   send(input: SendInput): Promise<void>;
   applyRewrite(input: { commentId: string; proposalId: string; replacement: string }): Promise<Message>;
   restoreAnswer(input: { conversationId: string; answerId: string }): Promise<Message>;

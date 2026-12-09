@@ -10,7 +10,7 @@ import { Store } from './store.cjs';
 import { commentInput, mainInput, readOnlyOverrides } from './context.cjs';
 import { commentReply, commentSchema, parseCommentResponse } from './comment-response.cjs';
 import { answerRoot, answerVersions, commentTarget, latestAnswer, rebaseTarget } from '../shared/revisions.cjs';
-import type { CommentInput, Conversation, DeletedComment, DesktopEvent, Message, Mode, PendingRequest, RequestReply, RewriteTarget, Runtime, SendInput, Tool } from '../shared/models.js';
+import type { CommentInput, Conversation, DeletedComment, DeletedConversation, DesktopEvent, Message, Mode, PendingRequest, RequestReply, RewriteTarget, Runtime, SendInput, Tool } from '../shared/models.js';
 
 const exec = promisify(execFile);
 const policy = (mode: Mode, cwd: string) => mode === 'read'
@@ -151,10 +151,12 @@ export class Service extends EventEmitter {
   }
   async createComment(input: CommentInput) {
     const parent = this.conversation(input.parentId);
+    if (this.deleting.has(parent.id)) throw new Error('这个会话正在删除');
     const answer = parent.messages.find(item => item.id === input.answerId && item.role === 'assistant');
     if (parent.kind !== 'main' || !answer || answer.status !== 'completed') throw new Error('请在已完成的回答上创建讨论');
     if (!input.quote?.trim() || !input.anchors.length) throw new Error('请先选中原文');
     const { selectionRange } = await import('../shared/markdown.js');
+    if (this.deleting.has(parent.id) || !this.store.state.conversations.includes(parent)) throw new Error('这个会话正在删除或已删除');
     let sourceRange;
     try { sourceRange = selectionRange(answer.text, answer.id, input.anchors); }
     catch { /* Discussion supports all selections; rewrite requires an exact Markdown interval. */ }
@@ -170,36 +172,56 @@ export class Service extends EventEmitter {
   async deleteComment(id: string): Promise<DeletedComment> {
     const comment = this.conversation(id);
     if (comment.kind !== 'comment') throw new Error('只能删除独立讨论');
-    if (this.deleting.has(id)) throw new Error('这条讨论正在删除');
-    this.deleting.add(id);
+    const deleted = await this.removeConversations([comment]);
+    return { id, proposalIds: deleted.proposalIds };
+  }
+  async deleteConversation(id: string): Promise<DeletedConversation> {
+    const main = this.conversation(id);
+    if (main.kind !== 'main') throw new Error('只能删除主会话');
+    return this.removeConversations([main, ...this.store.state.conversations.filter(item => item.parentId === id)]);
+  }
+  private async releaseConversation(conversation: Conversation) {
+    const id = conversation.id;
+    const task = this.busy.get(id);
+    // Preparation checks the deletion flag before it can submit another turn.
+    if (task && !task.turnId) await task.prepared;
+    if (conversation.activeTurn && conversation.activeTurn !== 'preparing') {
+      try { await this.interrupt(id); }
+      catch (error) {
+        // The turn can finish before interrupt arrives; unsubscribe still releases its writer.
+        if (!(error instanceof Error) || error.message !== 'no active turn to interrupt') throw error;
+      }
+    }
+    const owner = this.loaded.get(id);
+    if (owner && conversation.threadId) {
+      await owner.unsubscribe(conversation.threadId);
+      if (this.loaded.get(id) === owner) this.loaded.delete(id);
+    }
+    if (this.busy.has(id)) this.end(conversation, 'interrupted');
+  }
+  private async removeConversations(targets: Conversation[]): Promise<DeletedConversation> {
+    if (targets.some(item => this.deleting.has(item.id))) throw new Error('会话或讨论正在删除');
+    // Freeze the entire family before waiting for any task to release its writer.
+    for (const item of targets) this.deleting.add(item.id);
     try {
-      const task = this.busy.get(id);
-      // Preparation checks the deletion flag before it can submit another turn.
-      if (task && !task.turnId) await task.prepared;
-      if (comment.activeTurn && comment.activeTurn !== 'preparing') {
-        try { await this.interrupt(id); }
-        catch (error) {
-          // Codex can acknowledge a turn before its actor starts, or finish it before interrupt arrives.
-          // Releasing the writer below still waits for thread/closed in this case.
-          if (!(error instanceof Error) || error.message !== 'no active turn to interrupt') throw error;
-        }
-      }
-      const owner = this.loaded.get(id);
-      if (owner && comment.threadId) {
-        await owner.unsubscribe(comment.threadId);
-        if (this.loaded.get(id) === owner) this.loaded.delete(id);
-      }
-      if (this.busy.has(id)) this.end(comment, 'interrupted');
+      for (const item of targets) await this.releaseConversation(item);
       return await this.revise(async () => {
         const conversations = this.store.state.conversations;
-        const index = conversations.indexOf(comment);
-        const deleted = { id, proposalIds: comment.messages.flatMap(message => message.rewrite ? [message.rewrite.id] : []) };
-        conversations.splice(index, 1);
+        const records = targets.map(item => ({ item, index: conversations.indexOf(item) })).sort((a, b) => a.index - b.index);
+        const deleted = {
+          id: targets[0].id, conversationIds: targets.map(item => item.id),
+          messageIds: targets.flatMap(item => item.messages.map(message => message.id)),
+          proposalIds: targets.flatMap(item => item.messages.flatMap(message => message.rewrite ? [message.rewrite.id] : []))
+        };
+        for (const record of [...records].reverse()) conversations.splice(record.index, 1);
         try { await this.store.save(); }
-        catch (error) { conversations.splice(index, 0, comment); this.publish(); throw error; }
+        catch (error) {
+          for (const record of records) conversations.splice(record.index, 0, record.item);
+          this.publish(); throw error;
+        }
         this.publish(); return deleted;
       });
-    } finally { this.deleting.delete(id); }
+    } finally { for (const item of targets) this.deleting.delete(item.id); }
   }
   private revise<T>(operation: () => Promise<T>) {
     const result = this.revisionTail.then(operation);
@@ -247,6 +269,7 @@ export class Service extends EventEmitter {
   async restoreAnswer(input: { conversationId: string; answerId: string }) {
     return this.revise(async () => {
       const parent = this.conversation(input.conversationId);
+      if (this.deleting.has(parent.id)) throw new Error('这个会话正在删除');
       const original = parent.messages.find(item => item.id === input.answerId && item.role === 'assistant' && item.status === 'completed');
       if (parent.kind !== 'main' || !original) throw new Error('找不到回答版本');
       if (parent.activeTurn) throw new Error('请先等待主对话任务结束再恢复版本');
@@ -518,6 +541,7 @@ export class Service extends EventEmitter {
   async reply(input: RequestReply) {
     const request = this.pending.get(input.id);
     if (!request) throw new Error('这个请求已经结束');
+    if (input.accept && this.deleting.has(request.view.conversationId)) throw new Error('这个会话正在删除');
     const { method } = request.view;
     let result: unknown;
     if (method === 'item/tool/requestUserInput') {

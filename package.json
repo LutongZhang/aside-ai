@@ -1,6 +1,6 @@
 {
   "name": "aside",
-  "version": "0.2.11",
+  "version": "0.2.12",
   "description": "Aside desktop client for anchored AI discussions",
   "private": true,
   "type": "module",

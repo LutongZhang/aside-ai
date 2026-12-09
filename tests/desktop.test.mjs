@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
-import { chmod, mkdir, mkdtemp, readFile, rm, symlink } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { resolve, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { once } from 'node:events';
@@ -13,7 +13,7 @@ const { CodexRPC } = require('../dist-desktop/desktop/rpc.cjs');
 const { commentInput, parentSnapshot, readOnlyOverrides } = require('../dist-desktop/desktop/context.cjs');
 const { latestAnswer, commentTarget, currentAnswers } = require('../dist-desktop/shared/revisions.cjs');
 const { selectionRange, blocks: mappedBlocks } = await import('../dist-desktop/shared/markdown.js');
-const { forgetDiscussion } = await import('../dist-desktop/shared/discussions.js');
+const { forgetConversation, forgetDiscussion } = await import('../dist-desktop/shared/discussions.js');
 const { commentAnchors } = await import('../dist-desktop/shared/annotations.js');
 const fixture = resolve('tests/fake-codex.mjs');
 await chmod(fixture, 0o700);
@@ -157,6 +157,166 @@ test('deleting a discussion persists its removal, preserves adopted revisions an
   assert.deepEqual(recovered.state.conversations.find(item => item.id === main.id).messages, JSON.parse(JSON.stringify(versions)));
   await assert.rejects(service.send({ id: first.id, text: 'late send', mode: 'read' }), /找不到会话/);
   await assert.rejects(service.deleteComment(main.id), /只能删除独立讨论/);
+}));
+
+test('conversation cleanup cascades revisions and discussions, persists and preserves workspace files and other UI state', async () => withService(async ({ service, store, path }) => {
+  const workspacePath = join(path, 'workspace'); await mkdir(workspacePath);
+  const file = join(workspacePath, 'generated.md'); await writeFile(file, 'keep generated file');
+  const workspace = await service.addWorkspace(workspacePath);
+  const main = await service.createConversation(workspace.id); await finish(service, main);
+  const answer = main.messages.at(-1);
+  const first = await paragraphComment(service, main, answer, 0);
+  const other = await service.createConversation(workspace.id); await finish(service, other);
+  const second = await paragraphComment(service, main, answer, 1);
+  await finish(service, first, 'Changed first paragraph');
+  const proposal = first.messages.at(-1).rewrite;
+  const revision = await service.applyRewrite({ commentId: first.id, proposalId: proposal.id, replacement: proposal.replacement });
+  await service.restoreAnswer({ conversationId: main.id, answerId: answer.id });
+  const kept = structuredClone(other), workspaces = structuredClone(store.state.workspaces);
+  const family = [main, first, second], messageIds = family.flatMap(item => item.messages.map(message => message.id));
+  const ui = {
+    selected: main.id, comment: second.id, drafts: { [main.id]: 'main', [first.id]: 'comment', [other.id]: 'keep' },
+    positions: { [main.id]: 400, [second.id]: 10, [other.id]: 120 },
+    rewriteDrafts: { [proposal.id]: 'discard', keep: 'candidate' }, showVersions: { [revision.id]: true, kept: true },
+    viewedVersions: { [answer.id]: revision.id, kept: 'kept-version' }, panel: 'discussion', panelOpen: true, dark: true
+  };
+  const deleted = await service.deleteConversation(main.id);
+  assert.deepEqual(deleted, { id: main.id, conversationIds: family.map(item => item.id), messageIds, proposalIds: [proposal.id] });
+  assert.deepEqual(store.state.conversations, [kept]);
+  assert.deepEqual(store.state.workspaces, workspaces);
+  assert.equal(await readFile(file, 'utf8'), 'keep generated file');
+  for (const item of family) { assert.ok(!service.loaded.has(item.id)); assert.ok(!service.busy.has(item.id)); }
+  const clean = forgetConversation(ui, deleted);
+  assert.equal(clean.selected, undefined); assert.equal(clean.comment, undefined);
+  assert.deepEqual(clean.drafts, { [other.id]: 'keep' }); assert.deepEqual(clean.positions, { [other.id]: 120 });
+  assert.deepEqual(clean.rewriteDrafts, { keep: 'candidate' });
+  assert.deepEqual(clean.showVersions, { kept: true }); assert.deepEqual(clean.viewedVersions, { kept: 'kept-version' });
+  assert.equal(clean.dark, true); assert.equal(ui.drafts[main.id], 'main');
+  const unaffected = { ...ui, selected: other.id, comment: 'other-comment' };
+  assert.equal(forgetConversation(unaffected, deleted).selected, other.id);
+  assert.equal(forgetConversation(unaffected, deleted).comment, 'other-comment');
+  const recovered = new Store(path); await recovered.load();
+  assert.deepEqual(recovered.state.conversations, JSON.parse(JSON.stringify([kept])));
+  await assert.rejects(service.send({ id: main.id, text: 'late', mode: 'read' }), /找不到会话/);
+}));
+
+test('conversation deletion stops its approved writer and child reader while an unrelated reader continues', async () => withService(async ({ service, store, path, workspace }) => {
+  const main = await service.createConversation(workspace.id); await finish(service, main);
+  const child = await paragraphComment(service, main, main.messages.at(-1), 0);
+  const other = await service.createConversation(workspace.id);
+  await service.send({ id: child.id, text: 'WAIT_CHILD', mode: 'read' });
+  await service.send({ id: other.id, text: 'WAIT_OTHER', mode: 'read' });
+  await service.send({ id: main.id, text: 'APPROVAL', mode: 'write' });
+  await waitFor(() => service.pending.size > 0);
+  const request = [...service.pending.values()][0], otherTurn = other.activeTurn;
+  const lateThread = main.threadId, lateTurn = main.activeTurn;
+  await service.deleteConversation(main.id);
+  assert.equal(service.pending.size, 0);
+  assert.ok(!service.loaded.has(main.id) && !service.loaded.has(child.id));
+  assert.ok(!service.busy.has(main.id) && !service.busy.has(child.id));
+  assert.equal(other.activeTurn, otherTurn); assert.equal(other.error, undefined);
+  assert.equal(service.readRPC.ready, true); assert.equal(service.rpc.ready, true);
+  const log = (await readFile(join(path, 'rpc.jsonl'), 'utf8')).trim().split('\n').map(JSON.parse);
+  assert.ok(log.some(item => item.id === request.rpcId && item.result?.decision === 'decline'));
+  assert.ok(!log.some(item => item.method === 'thread/unsubscribe' && item.params.threadId === other.threadId));
+  service.notification(service.rpc, { method: 'item/agentMessage/delta', params: { threadId: lateThread, turnId: lateTurn, itemId: 'late', delta: 'late' } });
+  assert.deepEqual(store.state.conversations.map(item => item.id), [other.id]);
+  const writer = await service.createConversation(workspace.id);
+  await finish(service, writer, 'write after deletion', 'write');
+  await service.interrupt(other.id); await waitFor(() => !other.activeTurn);
+  await finish(service, other, 'reader continues');
+}));
+
+test('family is frozen during child preparation and concurrent annotation creation cannot leave an orphan', async () => withService(async ({ service, store, path, workspace }) => {
+  const main = await service.createConversation(workspace.id); await finish(service, main);
+  const answer = main.messages.at(-1), child = await paragraphComment(service, main, answer, 0);
+  const save = store.save.bind(store);
+  let release, entered;
+  const held = new Promise(resolve => { release = resolve; }), prepared = new Promise(resolve => { entered = resolve; });
+  store.save = () => child.threadId && child.activeTurn === 'preparing' ? (entered(), held.then(save)) : save();
+  try {
+    const sending = service.send({ id: child.id, text: 'CANCELLED_FAMILY', mode: 'write' }).catch(error => error.message);
+    await prepared;
+    const creating = paragraphComment(service, main, answer, 1).catch(error => error.message);
+    const deleting = service.deleteConversation(main.id);
+    await assert.rejects(service.send({ id: main.id, text: 'late main', mode: 'read' }), /正在删除/);
+    await assert.rejects(service.send({ id: child.id, text: 'late child', mode: 'read' }), /正在删除/);
+    await assert.rejects(service.deleteConversation(main.id), /正在删除/);
+    await assert.rejects(service.deleteComment(child.id), /正在删除/);
+    await assert.rejects(service.restoreAnswer({ conversationId: main.id, answerId: answer.id }), /正在删除/);
+    assert.match(await creating, /正在删除|已删除/);
+    release(); assert.match(await sending, /发送已取消/);
+    await deleting;
+  } finally { release(); store.save = save; }
+  assert.equal(store.state.conversations.length, 0);
+  const log = (await readFile(join(path, 'rpc.jsonl'), 'utf8')).trim().split('\n').map(JSON.parse);
+  assert.ok(!log.some(item => item.method === 'turn/start' && item.params.threadId === child.threadId));
+  assert.ok(log.some(item => item.method === 'thread/unsubscribe' && item.params.threadId === child.threadId));
+  const other = await service.createConversation(workspace.id); await finish(service, other, 'lock released', 'write');
+}));
+
+test('failed cascade save restores original order without discarding a conversation created while saving', async () => withService(async ({ service, store, path, workspace }) => {
+  const main = await service.createConversation(workspace.id); await finish(service, main);
+  const child = await paragraphComment(service, main, main.messages.at(-1), 0); await finish(service, child);
+  const other = await service.createConversation(workspace.id);
+  const before = [...store.state.conversations], history = structuredClone(main.messages), save = store.save.bind(store);
+  let entered, rejectSave, failNext = true;
+  const enteredSave = new Promise(resolve => { entered = resolve; });
+  const held = new Promise((resolve, reject) => { rejectSave = reject; });
+  store.save = () => {
+    if (!store.state.conversations.includes(main) && failNext) { failNext = false; entered(); return held; }
+    return save();
+  };
+  try {
+    const deleting = service.deleteConversation(main.id).catch(error => error.message);
+    await enteredSave;
+    const created = await service.createConversation(workspace.id);
+    rejectSave(new Error('injected cascade save failure'));
+    assert.equal(await deleting, 'injected cascade save failure');
+    assert.deepEqual(store.state.conversations, [...before, created]);
+    assert.deepEqual(main.messages, history);
+    assert.equal(service.deleting.size, 0);
+    await finish(service, child, 'discussion after save failure');
+    await service.deleteConversation(main.id);
+    assert.deepEqual(store.state.conversations.map(item => item.id), [other.id, created.id]);
+    const recovered = new Store(path); await recovered.load();
+    assert.deepEqual(recovered.state.conversations.map(item => item.id), [other.id, created.id]);
+  } finally { store.save = save; }
+}));
+
+test('partial family release failure keeps all records and permits resuming and retrying', async () => withService(async ({ service, store, workspace }) => {
+  const main = await service.createConversation(workspace.id); await finish(service, main);
+  const child = await paragraphComment(service, main, main.messages.at(-1), 0); await finish(service, child);
+  const before = structuredClone(store.state.conversations), owner = service.loaded.get(child.id);
+  const unsubscribe = owner.unsubscribe.bind(owner);
+  owner.unsubscribe = id => id === child.threadId ? Promise.reject(new Error('injected child release failure')) : unsubscribe(id);
+  try { await assert.rejects(service.deleteConversation(main.id), /child release failure/); }
+  finally { owner.unsubscribe = unsubscribe; }
+  assert.deepEqual(store.state.conversations, before);
+  assert.equal(service.loaded.has(main.id), false); assert.equal(service.loaded.get(child.id), owner);
+  assert.equal(service.deleting.size, 0);
+  await finish(service, main, 'resume main after release failure');
+  await finish(service, child, 'continue child after release failure');
+  await service.deleteConversation(main.id);
+  assert.equal(store.state.conversations.length, 0);
+}));
+
+test('deleting the final conversation stays empty and restart creates a new thread without restoring deleted history', async () => withService(async ({ service, store, path }) => {
+  const main = await service.createConversation(); await finish(service, main);
+  const thread = main.threadId;
+  const child = await paragraphComment(service, main, main.messages.at(-1), 0);
+  await assert.rejects(service.deleteConversation(child.id), /只能删除主会话/);
+  await service.deleteConversation(main.id);
+  assert.equal(store.state.conversations.length, 0);
+  const recovered = new Store(path); await recovered.load();
+  assert.equal(recovered.state.conversations.length, 0);
+  await service.initialize();
+  const created = store.state.conversations[0];
+  assert.notEqual(created.id, main.id); assert.equal(created.messages.length, 0);
+  assert.equal(store.state.workspaces.filter(item => item.kind === 'chat').length, 1);
+  await finish(service, created);
+  assert.notEqual(created.threadId, thread);
+  assert.equal(store.state.conversations.length, 1);
 }));
 
 test('deleting a running writer stops only that discussion and releases its lock before another write', async () => withService(async ({ service, workspace }) => {

@@ -1,5 +1,12 @@
 :root{font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","PingFang SC","Segoe UI",sans-serif;color:#292929;background:#fafafa;font-synthesis:none;--bg:#fafafa;--surface:#fff;--subtle:#f3f3f3;--sidebar:#f0f0f0;--text:#292929;--muted:#898989;--line:#e8e8e8;--strong:#222;--highlight:#e9eadf;--shadow:0 16px 60px #0002;color-scheme:light}
 .reader { overflow-anchor: none; }
+.session-row{display:flex;align-items:center;border-radius:6px}
+.session-row.selected{background:var(--surface);box-shadow:0 1px 3px #00005}
+.session-row .session{flex:1;min-width:0;width:auto}
+.delete-session{display:flex;align-items:center;padding:8px;margin-right:3px;border-radius:4px;color:var(--muted);opacity:0}
+.session-row:hover .delete-session,.session-row:focus-within .delete-session{opacity:1}
+.delete-session:hover{color:var(--text);background:var(--subtle)}
+@media(hover:none){.delete-session{opacity:1}}
 .answer-block.just-rewritten{background:var(--highlight);border-radius:4px}
 .version-select{margin-left:auto;max-width:240px;font-size:11px;color:var(--text);border:1px solid var(--line);border-radius:5px;background:var(--surface);padding:4px 6px}
 .version-restore{font-size:10px;padding:4px;border-radius:4px;white-space:nowrap}
