@@ -1,0 +1,248 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createRequire } from 'node:module';
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { once } from 'node:events';
+const require = createRequire(import.meta.url);
+const { Store } = require('../dist-desktop/desktop/store.cjs');
+const { Service } = require('../dist-desktop/desktop/service.cjs');
+const target = (id = 'target-1') => ({ id, app: 'Word', bundleId: 'com.microsoft.Word', document: 'fixture.docx', text: '原文', adapter: 'word', label: '正文', capturedAt: 1, writable: true });
+async function fixture(work) {
+  const directory = await mkdtemp(join(tmpdir(), 'aside-system-'));
+  const store = new Store(directory); await store.load();
+  const calls = [];
+  const bridge = { status: { supported: true, enabled: true, trusted: true }, capture: async () => target(), fileContext: async () => undefined, refreshFile: async () => ({ status: 'refreshed' }), apply: async (...args) => { calls.push(args); } };
+  const service = new Service(store, bridge);
+  try { await work({ directory, store, service, bridge, calls }); }
+  finally { await service.close(); await rm(directory, { recursive: true, force: true }); }
+}
+function suggestion(conversation, id = 'proposal-1') {
+  const proposal = { id, target: structuredClone(conversation.systemTarget), replacement: '改写', status: 'ready' };
+  conversation.messages.push({ id: `message-${id}`, role: 'assistant', text: '建议', turnId: 'turn', status: 'completed', createdAt: 1, version: 1, systemProposal: proposal });
+  return proposal;
+}
+const apply = (service, conversation, proposal, mode = 'write') => service.applySystemProposal({ conversationId: conversation.id, proposalId: proposal.id, mode });
+test('assistant accepts questions without native selection or permissions and persists independent drafts', () => fixture(async ({ directory, service, bridge, calls }) => {
+  const oldLog = process.env.FAKE_RPC_LOG;
+  process.env.FAKE_RPC_LOG = join(directory, 'rpc.jsonl');
+  bridge.status.enabled = false; bridge.status.trusted = false;
+  try {
+    await service.saveSystemDraft({ id: '', text: '尚未发送的问题' });
+    await service.connect(resolve('tests/fake-codex.mjs'));
+    const conversation = await service.createSystemDiscussion();
+    assert.equal(conversation.systemAssistant, true);
+    assert.equal(conversation.systemTarget, undefined);
+    await service.saveSystemDraft({ id: conversation.id, text: '保留追问草稿' });
+    await service.send({ id: conversation.id, text: '解释 MVCC', mode: 'write' });
+    while (conversation.activeTurn) await once(service, 'event');
+    assert.equal(conversation.mode, 'read');
+    assert.equal(conversation.error, undefined);
+    assert.equal(calls.length, 0);
+    const requests = (await readFile(process.env.FAKE_RPC_LOG, 'utf8')).trim().split('\n').map(JSON.parse);
+    const start = requests.find(item => item.method === 'turn/start');
+    assert.equal(start.params.sandboxPolicy.type, 'readOnly');
+    assert.equal(start.params.outputSchema, undefined);
+    const reload = new Store(directory); await reload.load();
+    assert.equal(reload.state.conversations.find(item => item.id === conversation.id).systemAssistant, true);
+    assert.equal(reload.state.systemDrafts[''], '尚未发送的问题');
+    assert.equal(reload.state.systemDrafts[conversation.id], '保留追问草稿');
+    const ordinary = await service.createConversation();
+    await assert.rejects(service.saveSystemDraft({ id: ordinary.id, text: '不属于助手' }), /草稿无效/);
+  } finally { if (oldLog) process.env.FAKE_RPC_LOG = oldLog; else delete process.env.FAKE_RPC_LOG; }
+}));
+test('system discussions freeze references, isolate threads, and force model execution to read-only', () => fixture(async ({ directory, service, bridge }) => {
+  const oldLog = process.env.FAKE_RPC_LOG;
+  process.env.FAKE_RPC_LOG = join(directory, 'rpc.jsonl');
+  try {
+    await service.connect(resolve('tests/fake-codex.mjs'));
+    const reference = target(), first = await service.createSystemDiscussion(reference);
+    reference.text = '后来选中的内容'; bridge.status.selection = reference;
+    const second = await service.createSystemDiscussion(target('target-2'));
+    await Promise.all([first, second].map(async conversation => {
+      await service.send({ id: conversation.id, text: '解释', mode: 'write' });
+      while (conversation.activeTurn) await once(service, 'event');
+    }));
+    assert.notEqual(first.threadId, second.threadId);
+    assert.equal(first.systemTarget.text, '原文');
+    assert.equal(first.mode, 'read');
+    const requests = (await readFile(process.env.FAKE_RPC_LOG, 'utf8')).trim().split('\n').map(JSON.parse);
+    const starts = requests.filter(item => item.method === 'turn/start');
+    assert.equal(starts.length, 2);
+    for (const request of starts) {
+      assert.equal(request.params.sandboxPolicy.type, 'readOnly');
+      assert.ok(request.params.outputSchema);
+      assert.equal(JSON.parse(request.params.input[0].text).immutableReference.text, '原文');
+    }
+  } finally { if (oldLog) process.env.FAKE_RPC_LOG = oldLog; else delete process.env.FAKE_RPC_LOG; }
+}));
+test('explicit application journals the original target, preserves history, and cannot apply twice', () => fixture(async ({ directory, service, store, bridge, calls }) => {
+  const conversation = await service.createSystemDiscussion(target()), proposal = suggestion(conversation);
+  const other = suggestion(conversation, 'other');
+  await assert.rejects(apply(service, conversation, proposal, 'read'), /确认应用/);
+  bridge.apply = async (...args) => {
+    const saved = JSON.parse(await readFile(join(directory, 'state.json'), 'utf8'));
+    assert.equal(saved.conversations.find(item => item.id === conversation.id).messages[0].systemProposal.status, 'applying');
+    calls.push(args);
+  };
+  const results = await Promise.allSettled([apply(service, conversation, proposal), apply(service, conversation, proposal)]);
+  assert.equal(results.filter(item => item.status === 'fulfilled').length, 1);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0][0].id, 'target-1');
+  assert.equal(proposal.status, 'applied');
+  assert.equal(other.status, 'conflict');
+  assert.equal(conversation.systemTarget.text, '原文');
+  const reload = new Store(directory); await reload.load();
+  assert.equal(reload.state.conversations.find(item => item.id === conversation.id).messages[0].systemProposal.status, 'applied');
+  assert.equal(store.state.conversations.includes(conversation), true);
+}));
+test('stale native target rejects application and records conflict', () => fixture(async ({ service, bridge }) => {
+  const conversation = await service.createSystemDiscussion(target()), proposal = suggestion(conversation);
+  bridge.apply = async () => { throw new Error('原文已变化，请重新选择'); };
+  await assert.rejects(apply(service, conversation, proposal), /已变化/);
+  assert.equal(proposal.status, 'conflict');
+  await assert.rejects(apply(service, conversation, proposal), /重新选择/);
+}));
+test('failure before write remains retryable after permission is granted', () => fixture(async ({ service, bridge, calls }) => {
+  const conversation = await service.createSystemDiscussion(target()), proposal = suggestion(conversation);
+  bridge.apply = async () => { throw new Error('辅助功能权限已撤销'); };
+  await assert.rejects(apply(service, conversation, proposal), /权限/);
+  assert.equal(proposal.status, 'ready');
+  bridge.apply = async (...args) => { calls.push(args); };
+  await apply(service, conversation, proposal);
+  assert.equal(calls.length, 1); assert.equal(proposal.status, 'applied');
+}));
+test('failed application journal prevents native writes', () => fixture(async ({ service, store, calls }) => {
+  const conversation = await service.createSystemDiscussion(target()), proposal = suggestion(conversation), save = store.save.bind(store);
+  store.save = async () => { throw new Error('disk full'); };
+  await assert.rejects(apply(service, conversation, proposal), /disk full/);
+  store.save = save;
+  assert.equal(calls.length, 0); assert.equal(proposal.status, 'ready');
+}));
+test('persist failure after native write prevents repeated application and reload marks uncertainty', () => fixture(async ({ directory, service, store, bridge }) => {
+  const conversation = await service.createSystemDiscussion(target()), proposal = suggestion(conversation), save = store.save.bind(store);
+  bridge.apply = async () => { store.save = async () => { throw new Error('disk full'); }; };
+  await assert.rejects(apply(service, conversation, proposal), /已写入原应用.*历史保存失败/);
+  assert.equal(proposal.status, 'applied');
+  await assert.rejects(apply(service, conversation, proposal), /已应用/);
+  const reload = new Store(directory); await reload.load();
+  assert.equal(reload.state.conversations.find(item => item.id === conversation.id).messages[0].systemProposal.status, 'uncertain');
+  store.save = save;
+}));
+test('unconfirmed writes and deleted system discussions retain no retry or draft residue', () => fixture(async ({ service, store, bridge }) => {
+  const conversation = await service.createSystemDiscussion(target()), proposal = suggestion(conversation);
+  bridge.apply = async () => { throw new Error('回写结果未确认，请检查原应用后重新选择'); };
+  await assert.rejects(apply(service, conversation, proposal), /未确认/);
+  assert.equal(proposal.status, 'uncertain');
+  store.state.systemDrafts = { [conversation.id]: '草稿', keep: '保留' };
+  const deleted = await service.deleteConversation(conversation.id);
+  assert.ok(deleted.proposalIds.includes(proposal.id));
+  assert.deepEqual(store.state.systemDrafts, { keep: '保留' });
+}));
+const fileContext = path => ({
+  path, format: 'xlsx', app: 'Excel', bundleId: 'com.microsoft.Excel', capturedAt: Date.now(),
+  selection: { kind: 'excel', label: '数据!G2', sheet: '数据', ranges: ['$G$2'], usedRange: '$A$1:$G$8' }
+});
+async function fileFixture(work) {
+  await fixture(async context => {
+    const oldLog = process.env.FAKE_RPC_LOG;
+    process.env.FAKE_RPC_LOG = join(context.directory, 'rpc.jsonl');
+    try {
+      const path = join(context.directory, 'book.xlsx');
+      await writeFile(path, '其他列的数据与公式');
+      const file = fileContext(path), captured = [];
+      context.bridge.fileContext = async (_target, save) => { captured.push(save); return structuredClone(file); };
+      await context.service.connect(resolve('tests/fake-codex.mjs'));
+      await work({ ...context, file, captured });
+    } finally { if (oldLog) process.env.FAKE_RPC_LOG = oldLog; else delete process.env.FAKE_RPC_LOG; }
+  });
+}
+const waitTurn = async (service, conversation) => { while (conversation.activeTurn) await once(service, 'event'); };
+test('ordinary assistant detects the whole workbook and directly edits an empty selected cell without apply', () => fileFixture(async ({ service, bridge, file, captured, calls, directory }) => {
+  const conversation = await service.createSystemDiscussion();
+  let refreshes = 0;
+  bridge.refreshFile = async current => { assert.equal(current.path, file.path); refreshes++; return { status: 'refreshed' }; };
+  await service.send({ id: conversation.id, text: 'EDIT:已填写G2', mode: 'read' });
+  await waitTurn(service, conversation);
+  assert.equal(await readFile(file.path, 'utf8'), '其他列的数据与公式已填写G2');
+  assert.equal(conversation.mode, 'write');
+  assert.equal(conversation.messages.at(-1).systemProposal, undefined);
+  assert.equal(conversation.messages.at(-1).fileEdit.status, 'refreshed');
+  assert.equal(refreshes, 1); assert.equal(calls.length, 0);
+  assert.deepEqual(captured, [undefined, true]);
+  const requests = (await readFile(join(directory, 'rpc.jsonl'), 'utf8')).trim().split('\n').map(JSON.parse);
+  const turn = requests.find(item => item.method === 'turn/start');
+  assert.equal(turn.params.outputSchema, undefined);
+  assert.equal(turn.params.sandboxPolicy.type, 'workspaceWrite');
+  assert.equal(turn.params.sandboxPolicy.writableRoots[0], await realpath(directory));
+  assert.equal(turn.params.sandboxPolicy.writableRoots.length, 2);
+  const context = JSON.parse(turn.params.input[0].text);
+  assert.equal(context.scratchDirectory, turn.params.sandboxPolicy.writableRoots[1]);
+  assert.deepEqual(context.document.selection.ranges, ['$G$2']);
+  assert.equal(context.document.path, file.path);
+  assert.match(conversation.messages.at(-1).text, /其他列的数据与公式/);
+}));
+test('empty Office capture is valid; every turn rereads content, multiple ranges, whole rows and columns', () => fileFixture(async ({ service, file, bridge }) => {
+  const selection = { ...target(), text: '', file };
+  const conversation = await service.createSystemDiscussion(selection);
+  await service.send({ id: conversation.id, text: '解释', mode: 'read' }); await waitTurn(service, conversation);
+  assert.equal(conversation.messages.at(-1).fileEdit.status, 'unchanged');
+  await writeFile(file.path, '其他工作表最新的数据');
+  file.selection.ranges = ['$A$1:$B$2', '$G:$G', '$4:$4'];
+  await service.send({ id: conversation.id, text: '解释新的选区', mode: 'read' }); await waitTurn(service, conversation);
+  assert.match(conversation.messages.at(-1).text, /其他工作表最新的数据/);
+  assert.match(conversation.messages.at(-1).text, /\$A\$1:\$B\$2,\$G:\$G,\$4:\$4/);
+  assert.deepEqual(conversation.systemFile.selection.ranges, file.selection.ranges);
+  assert.equal(conversation.systemTarget.text, '');
+}));
+test('changing document directories resumes the same thread with the latest cwd', () => fileFixture(async ({ directory, service, file }) => {
+  const conversation = await service.createSystemDiscussion();
+  await service.send({ id: conversation.id, text: '解释', mode: 'read' }); await waitTurn(service, conversation);
+  const thread = conversation.threadId;
+  const next = join(directory, 'next'); await mkdir(next); file.path = join(next, 'new.xlsx'); await writeFile(file.path, '新文件');
+  await service.send({ id: conversation.id, text: '解释新文件', mode: 'read' }); await waitTurn(service, conversation);
+  assert.equal(conversation.threadId, thread);
+  assert.match(conversation.messages.at(-1).text, /新文件/);
+  const requests = (await readFile(join(directory, 'rpc.jsonl'), 'utf8')).trim().split('\n').map(JSON.parse);
+  assert.equal(requests.filter(item => item.method === 'thread/resume').at(-1).params.cwd, await realpath(next));
+  assert.ok(requests.some(item => item.method === 'thread/unsubscribe'));
+}));
+test('document directory writer stays locked until Office refresh finishes; failures release it', () => fileFixture(async ({ service, bridge, file }) => {
+  const first = await service.createSystemDiscussion(), second = await service.createSystemDiscussion();
+  let release, entered;
+  const refreshing = new Promise(resolve => { entered = resolve; });
+  bridge.refreshFile = async () => { entered(); return new Promise(resolve => { release = () => resolve({ status: 'refreshed' }); }); };
+  await service.send({ id: first.id, text: 'EDIT:修改', mode: 'read' }); await refreshing;
+  await assert.rejects(service.send({ id: second.id, text: '解释', mode: 'read' }), /已有修改任务/);
+  assert.ok(first.activeTurn);
+  release(); await waitTurn(service, first);
+  bridge.refreshFile = async () => ({ status: 'refreshed' });
+  await service.send({ id: second.id, text: 'FAIL', mode: 'read' }); await waitTurn(service, second);
+  assert.match(second.error, /injected file turn failure/);
+  await service.send({ id: first.id, text: '解释', mode: 'read' }); await waitTurn(service, first);
+  assert.equal(first.error, undefined);
+}));
+test('capture or save failure never submits a generic turn, and retry succeeds', () => fileFixture(async ({ service, bridge, file, directory }) => {
+  const conversation = await service.createSystemDiscussion();
+  bridge.fileContext = async () => { throw new Error('自动化权限不足'); };
+  await assert.rejects(service.send({ id: conversation.id, text: '改文档', mode: 'read' }), /权限/);
+  let requests = (await readFile(join(directory, 'rpc.jsonl'), 'utf8')).trim().split('\n').map(JSON.parse);
+  assert.equal(requests.some(item => item.method === 'turn/start'), false);
+  bridge.fileContext = async (_target, save) => { if (save) throw new Error('Office 未保存当前修改'); return file; };
+  await assert.rejects(service.send({ id: conversation.id, text: '改文档', mode: 'read' }), /未保存/);
+  bridge.fileContext = async () => file;
+  await service.send({ id: conversation.id, text: '解释', mode: 'read' }); await waitTurn(service, conversation);
+  assert.equal(conversation.error, undefined);
+}));
+test('edits made in Office during a turn are retained and block overwriting until refresh recovers', () => fileFixture(async ({ service, bridge, file }) => {
+  const conversation = await service.createSystemDiscussion();
+  bridge.refreshFile = async () => ({ status: 'pending', error: 'Office 有新增的未保存内容' });
+  await service.send({ id: conversation.id, text: 'EDIT:结果', mode: 'read' }); await waitTurn(service, conversation);
+  assert.equal(conversation.messages.at(-1).fileEdit.status, 'pending');
+  await assert.rejects(service.send({ id: conversation.id, text: '继续', mode: 'read' }), /未保存/);
+  assert.equal(await readFile(file.path, 'utf8'), '其他列的数据与公式结果');
+  bridge.refreshFile = async () => ({ status: 'refreshed' });
+  await service.send({ id: conversation.id, text: '继续', mode: 'read' }); await waitTurn(service, conversation);
+  assert.equal(conversation.fileRefreshPending, undefined);
+}));

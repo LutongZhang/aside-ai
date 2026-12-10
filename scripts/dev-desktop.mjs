@@ -10,7 +10,7 @@ function start(command, args, env = {}) {
 function exit() { for (const child of children) child.kill(); }
 process.on('SIGINT', exit);
 process.on('SIGTERM', exit);
-const compile = start('npx', ['tsc', '-p', 'desktop/tsconfig.json']);
+const compile = start('node', ['scripts/build-desktop.mjs']);
 compile.on('exit', async code => {
   if (code) { process.exitCode = code; return; }
   const vite = start('npx', ['vite', '--host', '127.0.0.1', '--port', '4174', '--strictPort']);

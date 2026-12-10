@@ -1,6 +1,6 @@
 {
   "name": "aside",
-  "version": "0.2.12",
+  "version": "0.5.0",
   "description": "Aside desktop client for anchored AI discussions",
   "private": true,
   "type": "module",
@@ -8,7 +8,7 @@
   "scripts": {
     "dev": "vite --host 127.0.0.1 --port 4173 --strictPort",
     "check": "tsc --noEmit && tsc -p desktop/tsconfig.json --noEmit",
-    "build": "npm run check && vite build --base ./ && tsc -p desktop/tsconfig.json && node scripts/export-preview.mjs",
+    "build": "npm run check && vite build --base ./ && node scripts/build-desktop.mjs && node scripts/export-preview.mjs",
     "desktop": "npm run build && electron .",
     "desktop:dev": "node scripts/dev-desktop.mjs",
     "package": "npm run build && electron-builder --mac zip --arm64 --publish never",
@@ -26,11 +26,19 @@
     "files": [
       "dist/**/*",
       "dist-desktop/**/*",
+      "!dist-desktop/native/module-cache/**/*",
       "package.json"
     ],
+    "asarUnpack": ["dist-desktop/native/aside-assistant"],
     "mac": {
+      "identity": "-",
+      "hardenedRuntime": false,
+      "binaries": ["Contents/Resources/app.asar.unpacked/dist-desktop/native/aside-assistant"],
       "icon": "desktop/icon.icns",
       "category": "public.app-category.developer-tools",
+      "extendInfo": {
+        "NSAppleEventsUsageDescription": "Aside 读取当前 Office 文档和选区，保存当前编辑，并在 Codex 直接修改文件后刷新文档。"
+      },
       "target": [
         {
           "target": "zip",
@@ -45,9 +53,15 @@
     }
   },
   "dependencies": {
+    "@formulajs/formulajs": "^4.6.1",
+    "@xmldom/xmldom": "^0.9.12",
+    "fflate": "^0.8.4",
     "marked": "^18.4.0",
+    "parse5": "^8.1.1",
     "react": "18.3.1",
-    "react-dom": "18.3.1"
+    "react-dom": "18.3.1",
+    "xlsx": "https://cdn.sheetjs.com/xlsx-0.20.3/xlsx-0.20.3.tgz",
+    "xlsx-calc": "^0.9.2"
   },
   "devDependencies": {
     "@types/node": "^22.20.7",

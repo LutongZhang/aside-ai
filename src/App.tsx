@@ -2,6 +2,10 @@ import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Icon } from './Icon';
 import { AnnotatedText } from './AnnotatedText';
 import { RewriteCard } from './RewriteCard';
+import { DocumentViewer } from './DocumentViewer';
+import { SystemProposalCard } from './SystemAssistant';
+import { DocumentProposalCard } from './DocumentProposalCard';
+import type { DocumentView, DocumentSelection } from '../shared/documents';
 import { blocks } from './blocks';
 import { answerRoot, answerVersions, latestAnswer } from '../shared/revisions.cjs';
 import { forgetConversation, forgetDiscussion } from '../shared/discussions';
@@ -40,6 +44,8 @@ export function App() {
   const [command, setCommand] = useState('');
   const [deleteTarget, setDeleteTarget] = useState<Conversation | null>(null);
   const [deleting, setDeleting] = useState(false);
+  const [documentView, setDocumentView] = useState<DocumentView | null>(null);
+  const [documentLoading, setDocumentLoading] = useState(false);
   const reader = useRef<HTMLDivElement>(null);
   const article = useRef<HTMLDivElement>(null);
   const discussion = useRef<HTMLDivElement>(null);
@@ -59,6 +65,24 @@ export function App() {
   const models = runtime.models;
   const model = models.find(item => item.id === state.preferences.model);
   const canRun = Boolean(api && runtime.status === 'ready');
+  const documentRevision = state.documents?.find(item => item.id === main?.documentId)?.revision;
+
+  useEffect(() => {
+    let canceled = false;
+    setDocumentView(null);
+    if (!main?.documentId || !api) return;
+    setDocumentLoading(true);
+    api.document(main.documentId).then(view => { if (!canceled) setDocumentView(view); })
+      .catch(error => { if (!canceled) setNotice(error.message); })
+      .finally(() => { if (!canceled) setDocumentLoading(false); });
+    return () => { canceled = true; };
+  }, [main?.id]);
+  useEffect(() => {
+    if (!main?.documentId || !api || documentRevision === documentView?.document.revision) return;
+    let canceled = false;
+    api.document(main.documentId).then(view => { if (!canceled) setDocumentView(view); }).catch(error => { if (!canceled) setNotice(error.message); });
+    return () => { canceled = true; };
+  }, [main?.documentId, documentRevision]);
 
   useEffect(() => {
     if (!api) return;
@@ -164,6 +188,26 @@ export function App() {
     if (!api) return;
     const chosen = await run(() => api.chooseWorkspace());
     if (chosen) await newConversation(chosen);
+  }
+  async function openDocument(path?: string) {
+    if (!api) return;
+    const created = await run(() => path && workspace ? api.openDocument(workspace.id, path) : api.chooseDocument());
+    if (created) {
+      setUI(previous => ({ ...previous, selected: created.id, comment: undefined, panel: 'discussion', panelOpen: true }));
+      setMainMode('read');
+      const view = await run(() => api.document(created.documentId!));
+      if (view) setDocumentView(view);
+    }
+  }
+  async function discussDocument(selection: DocumentSelection) {
+    if (!api || !main || !documentView) return;
+    const created = await run(() => api.createDocumentComment({ parentId: main.id, selection, revision: documentView.revision }));
+    if (created) openComment(created.id);
+  }
+  async function viewDocumentVersion(revision?: number) {
+    if (!api || !main?.documentId) return;
+    const view = await run(() => api.document(main.documentId!, revision));
+    if (view) setDocumentView(view);
   }
   async function newConversation(target?: Workspace) {
     if (!api) return;
@@ -297,7 +341,7 @@ export function App() {
   function composer(conversation: Conversation | undefined, mode: Mode, setMode: (mode: Mode) => void, isComment = false) {
     const attached = images[conversation?.id ?? ''] ?? [];
     return <form className={`composer ${isComment ? 'discussion-composer' : ''}`} onSubmit={event => { event.preventDefault(); if (conversation) void send(conversation, mode); }}>
-      {mode === 'write' && <div className="mode-warning">允许修改当前工作目录{isComment ? ' · 引用旧回答时仍读取当前文件' : ''}</div>}
+      {mode === 'write' && <div className="mode-warning">{conversation?.documentId ? '建议在独立目录准备 · 点击应用后修改文件' : <>允许修改当前工作目录{isComment ? ' · 引用旧回答时仍读取当前文件' : ''}</>}</div>}
       {attached.length > 0 && <div className="attachments">{attached.map(path => <button type="button" key={path} onClick={() => setImages(previous => ({ ...previous, [conversation!.id]: attached.filter(item => item !== path) }))}>{path.split('/').pop()} <Icon name="close" size={12} /></button>)}</div>}
       <textarea aria-label={isComment ? '段落讨论输入' : '主对话输入'} value={draft(conversation?.id)} disabled={!conversation} placeholder={isComment ? '提出疑问或修改意见，AI 会给出建议…' : '给 Codex 一个任务，或从一个问题开始…'}
         onChange={event => conversation && setDraft(conversation.id, event.target.value)}
@@ -360,6 +404,14 @@ export function App() {
           if (answer) viewAnswer(latestAnswer(main!.messages, answer));
           setNotice('请在当前版本重新选中文字，继续提出修改意见');
         }} />}
+      {message.documentProposal && <DocumentProposalCard proposal={message.documentProposal} writable={commentMode === 'write'}
+        onApply={async () => { await run(async () => {
+          if (!api) return;
+          const view = await api.applyDocumentProposal({ commentId: owner.id, proposalId: message.documentProposal!.id, mode: commentMode });
+          setDocumentView(view); setNotice(`已应用到 ${view.document.name} v${view.revision}`);
+        }); }}
+        onRead={() => void viewDocumentVersion()} />}
+      {message.systemProposal && <SystemProposalCard conversation={owner} message={message} onError={setNotice} />}
       {message.role === 'assistant' && <div className="message-actions">
         <button title="复制回答" onClick={() => void run(() => navigator.clipboard.writeText(message.rewrite?.replacement ?? message.text))}><Icon name="copy" size={14} /></button>
         {!inComment && message.status === 'completed' && !old && <button disabled={Boolean(main?.activeTurn) || !canRun} title="重新生成，保留旧版本和讨论" onClick={() => void send(owner, mainMode, '请重新回答上一轮问题，并改进你刚才的回答。', message.id)}><Icon name="refresh" size={14} /></button>}
@@ -384,6 +436,8 @@ export function App() {
     <aside className="sidebar">
       <div className="brand-row"><span className="brand">Aside<span className="brand-period">.</span></span><button className="icon-button" title="新建对话" onClick={() => void newConversation()}><Icon name="edit" size={17} /></button></div>
       <button className="new-chat" onClick={() => void newConversation()}><Icon name="plus" size={16} /> 新对话 <kbd>⌘ N</kbd></button>
+      <button className="open-document" disabled={!api} onClick={() => void openDocument()}><Icon name="file" size={16} /> 打开文档</button>
+      <button className="system-open" disabled={!api} onClick={() => api && void run(() => api.systemShow())}><Icon name="chat" size={16} /> 系统助手 <kbd>⌘⇧Enter</kbd></button>
       <label className="search"><Icon name="search" size={14} /><input placeholder="搜索对话" aria-label="搜索对话" value={search} onChange={event => setSearch(event.target.value)} /><kbd>⌘ K</kbd></label>
       <div className="workspace-list">
         {state.workspaces.map(item => <div className="workspace-group" key={item.id}>
@@ -391,7 +445,7 @@ export function App() {
           {mains.filter(conversation => conversation.workspaceId === item.id && conversation.title.toLowerCase().includes(search.toLowerCase())).map(conversation => {
             const count = state.conversations.filter(comment => comment.parentId === conversation.id).length;
             return <div key={conversation.id} className={`session-row ${main?.id === conversation.id ? 'selected' : ''}`}><button className="session" onClick={() => selectMain(conversation.id)}>
-              <Icon name="chat" size={14} /><span>{conversation.title}</span>{conversation.activeTurn ? <span className="status-dot" /> : count > 0 ? <em>{count}</em> : null}
+              <Icon name={conversation.documentId ? 'file' : 'chat'} size={14} /><span>{conversation.title}</span>{conversation.activeTurn ? <span className="status-dot" /> : count > 0 ? <em>{count}</em> : null}
             </button><button className="delete-session" title="删除会话" aria-label={`删除会话：${conversation.title}`} disabled={deleting} onClick={() => setDeleteTarget(conversation)}><Icon name="trash" size={14} /></button></div>;
           })}
         </div>)}
@@ -419,10 +473,18 @@ export function App() {
         </div>
       </header>
       <div className="columns">
-        <main className="main-column">
+        <main className={`main-column ${main?.documentId ? 'document-column' : ''}`}>
           <div className="reader" ref={reader} onScroll={() => { if (reader.current && main) { positions.current[main.id] = reader.current.scrollTop; saveUI({ ...uiRef.current, positions: positions.current }); } setSelection(null); }}>
             <div className="article" ref={article} onMouseUp={readSelection} onKeyUp={event => { if (event.shiftKey) readSelection(); }}>
-              {!main?.messages.length && <div className="welcome">
+              {documentLoading && main?.documentId && <div className="activity">正在读取文档…</div>}
+              {documentView && main?.documentId === documentView.document.id && api && ['docx', 'xlsx', 'pptx'].includes(documentView.document.kind) && <div className="system-onboarding"><h2>在原应用中继续工作</h2><p>Office 文档使用原应用编辑。选中内容后按 ⌘⇧Enter 开始独立讨论。</p><button className="primary" onClick={() => void openDocument(documentView.document.path)}>在原应用打开</button></div>}
+              {documentView && main?.documentId === documentView.document.id && !['docx', 'xlsx', 'pptx'].includes(documentView.document.kind) && <DocumentViewer key={documentView.document.id} view={documentView}
+                onDiscuss={selection => void discussDocument(selection)} onVersion={revision => void viewDocumentVersion(revision)}
+                onRestore={() => api && void run(async () => { const view = await api.restoreDocument({ id: documentView.document.id, revision: documentView.revision, mode: mainMode }); setDocumentView(view); })}
+                writable={mainMode === 'write'} onSave={() => void openLink(main.workspaceId, documentView.document.path)}
+                onRefresh={() => void openDocument(documentView.document.path)} />}
+              {main?.systemTarget && <div className="system-reference"><strong>{main.systemTarget.app} · 原选区</strong><small>{main.systemTarget.document}</small><blockquote>{main.systemTarget.text}</blockquote><button onClick={() => api && void run(() => api.systemShow(main.id))}>在悬浮助手中继续讨论</button></div>}
+              {!main?.messages.length && !main?.documentId && !main?.systemTarget && <div className="welcome">
                 <div className="welcome-mark">a<span>·</span></div>
                 <span className="eyebrow">A LITTLE SPACE FOR BIG IDEAS</span>
                 <h1>从一个问题开始。<br /><span>在每个疑问旁，继续。</span></h1>
@@ -451,8 +513,8 @@ export function App() {
             ui.panel === 'discussion' ? <>
               {active ? <>
                 <div className="discussion-heading"><button className="text-button" onClick={() => setUI(previous => ({ ...previous, comment: undefined }))}><Icon name="back" size={13} /> 全部讨论</button><button className={`resolved-button ${active.resolved ? 'resolved' : ''}`} onClick={() => api && void run(() => api.resolve(active.id, !active.resolved))}><Icon name="check" size={13} />{active.resolved ? '已理解' : '标记已理解'}</button><button className="delete-discussion" title="删除整条独立讨论" onClick={() => setDeleteTarget(active)}>删除讨论</button></div>
-                <div className="quote-card"><div><span>{superseded.has(active.answerId ?? '') ? '对应旧版回答' : '原文引用'} · v{active.answerVersion}</span><button title="定位原文" onClick={() => locate(active)}><Icon name="locate" size={14} /></button></div><blockquote>{active.quote}</blockquote></div>
-                <div className="context-caption"><Icon name="layers" size={12} /> 最新主对话 + 原文版本 + 本讨论历史</div>
+                <div className="quote-card"><div><span>{active.documentId ? '文档选区' : superseded.has(active.answerId ?? '') ? '对应旧版回答' : '原文引用'} · v{active.documentReference?.revision ?? active.answerVersion}</span><button title="定位原文" onClick={() => active.documentId ? void viewDocumentVersion(active.documentReference?.revision) : locate(active)}><Icon name="locate" size={14} /></button></div><blockquote>{active.quote}</blockquote>{active.documentReference && <details><summary>开始讨论时的原文</summary><pre>{active.documentReference.original}</pre></details>}</div>
+                <div className="context-caption"><Icon name="layers" size={12} />{active.documentId ? '当前选区及依赖 + 固定原引用 + 本讨论历史' : '最新主对话 + 原文版本 + 本讨论历史'}</div>
                 <div className="discussion-messages" ref={discussion}>
                   {active.messages.length ? active.messages.map(message => renderMessage(message, active, true)) : <div className="discussion-empty"><p>在这段原文旁，多问一句。</p><div><button onClick={() => void send(active, 'read', '解释一下这段话，结合主对话上下文')}>解释一下</button><button onClick={() => void send(active, 'read', '给这段话举一个具体的例子')}>举个例子</button></div></div>}
                   {requestCards(active.id)}
@@ -466,7 +528,7 @@ export function App() {
               </div>}
             </> : ui.panel === 'files' ? <div className="file-panel">
               <div className="file-navigation"><button title="回到工作目录" onClick={() => { setFileDirectory(''); setFileView(null); }}><Icon name="folder" size={14} />{workspace?.name ?? '工作目录'}</button>{fileDirectory && <button title="上一级" onClick={() => { setFileDirectory(fileDirectory.slice(0, fileDirectory.lastIndexOf('/'))); setFileView(null); }}><Icon name="back" size={14} /></button>}</div>
-              {fileView ? <><div className="file-title"><button onClick={() => setFileView(null)}><Icon name="back" size={13} /></button>{fileView.name}</div><pre className="file-content">{fileView.content}</pre></> : fileEntries.map(file => <button className="file-entry" key={file.path} onClick={() => file.directory ? setFileDirectory(file.path) : api && workspace && void run(async () => setFileView({ name: file.name, content: await api.readFile(workspace.id, file.path) }))}><Icon name={file.directory ? 'folder' : 'file'} size={14} />{file.name}{file.directory && <Icon name="chevron" size={13} />}</button>)}
+              {fileView ? <><div className="file-title"><button onClick={() => setFileView(null)}><Icon name="back" size={13} /></button>{fileView.name}</div><pre className="file-content">{fileView.content}</pre></> : fileEntries.map(file => <button className="file-entry" key={file.path} onClick={() => file.directory ? setFileDirectory(file.path) : /\.(xlsx|csv|html?)$/i.test(file.name) ? void openDocument(file.path) : api && workspace && void run(async () => setFileView({ name: file.name, content: await api.readFile(workspace.id, file.path) }))}><Icon name={file.directory ? 'folder' : 'file'} size={14} />{file.name}{file.directory && <Icon name="chevron" size={13} />}</button>)}
             </div> : <div className="diff-panel"><div className="diff-heading">已产生的文件差异</div><p className="diff-note">权限请求显示在发起任务的对话中。</p>{(active?.diff || main?.diff) ? <pre>{(active?.diff || main?.diff)!.split('\n').map((line, index) => <div key={index} className={line.startsWith('+') ? 'added' : line.startsWith('-') ? 'removed' : ''}>{line || ' '}</div>)}</pre> : <div className="panel-placeholder"><Icon name="layers" size={24} /><p>还没有文件变更</p><span>执行任务后的 Diff 会显示在这里。</span></div>}</div>}
         </aside>
       </div>

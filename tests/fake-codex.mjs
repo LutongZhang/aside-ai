@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { createInterface } from 'node:readline';
-import { appendFileSync, mkdirSync, unlinkSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 if (process.argv.includes('--version')) { console.log('codex-cli 0.142.0'); process.exit(0); }
 const send = message => process.stdout.write(JSON.stringify(message) + '\n');
@@ -86,6 +86,19 @@ createInterface({ input: process.stdin }).on('line', line => {
     const turnId = `turn-${process.pid}-${++count}`, threadId = params.threadId, itemId = `answer-${turnId}`;
     turns.set(turnId, threadId);
     const task = params.input[0].text;
+    const direct = task.startsWith('{') ? JSON.parse(task) : undefined;
+    if (direct?.kind === 'Aside direct Office editing') {
+      reply({ turn: { id: turnId, status: 'inProgress', items: [] } });
+      send({ method: 'turn/started', params: { threadId, turn: { id: turnId } } });
+      if (direct.task === 'WAIT') return;
+      const bytes = readFileSync(direct.document.path);
+      const previous = bytes[0] === 0x50 && bytes[1] === 0x4b ? 'Office 完整文件' : bytes.toString('utf8');
+      if (direct.task.startsWith('EDIT:')) writeFileSync(direct.document.path, previous + direct.task.slice(5));
+      const text = `完整文件：${previous}；当前选区：${direct.document.selection.ranges?.join(',') ?? direct.document.selection.label}`;
+      send({ method: 'item/completed', params: { threadId, turnId, item: { type: 'agentMessage', id: itemId, text } } });
+      send({ method: 'turn/completed', params: { threadId, turn: { id: turnId, status: direct.task === 'FAIL' ? 'failed' : 'completed', error: direct.task === 'FAIL' ? { message: 'injected file turn failure' } : undefined } } });
+      return;
+    }
     const earlyStatus = /^EARLY_(completed|failed|interrupted)$/.exec(task)?.[1];
     if (earlyStatus || task === 'LATE_REJECT') {
       const status = earlyStatus || 'completed';
@@ -126,7 +139,8 @@ createInterface({ input: process.stdin }).on('line', line => {
       const replyText = suggests ? '建议调整这段，让表达更清楚。' : '这句话的意思是："先理解，再行动"。\n目前无需改写。';
       const candidate = context.task === '这段太生硬了，能自然一点吗？' ? '各位朋友，很高兴今天能和大家聊聊：怎样把一个小小的想法，变成真正有用的改变。'
         : context.task === '再改得简短一点' ? '朋友们，今天我们聊聊：怎样让一个小想法，带来真正的改变。' : context.task;
-      const replacement = suggests && context.rewriteTarget ? candidate : null;
+      const replacement = context.kind === 'Aside document discussion' && context.task.startsWith('DOC:')
+        ? context.task.slice(4) : suggests && context.rewriteTarget ? candidate : null;
       const text = context.task === 'INVALID_REWRITE' ? 'This is not a structured rewrite.'
         : context.task === 'INVALID_REPLACEMENT' ? JSON.stringify({ reply: '无效的建议', replacement: 42 })
           : JSON.stringify({ reply: replyText, replacement });

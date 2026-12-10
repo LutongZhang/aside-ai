@@ -1,11 +1,14 @@
-import { app, BrowserWindow, dialog, ipcMain, Menu, session, shell } from 'electron';
-import { join, resolve } from 'node:path';
+import { app, BrowserWindow, dialog, globalShortcut, ipcMain, Menu, nativeImage, screen, session, shell, Tray } from 'electron';
+import { dirname, join, resolve } from 'node:path';
 import { closeSync, fsyncSync, openSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { readFile, readdir, stat, writeFile } from 'node:fs/promises';
 import { Store } from './store.cjs';
 import { Service } from './service.cjs';
 import { saveWorkspaceFile, workspacePath } from './files.cjs';
 import { forgetConversation, forgetDiscussion } from '../shared/discussions.js';
+import { SystemAssistant } from './system.cjs';
+import type { SystemSelection } from '../shared/system.js';
+import type { DesktopEvent } from '../shared/models.js';
 
 if (process.env.ASIDE_DATA_DIR) app.setPath('userData', resolve(process.env.ASIDE_DATA_DIR));
 app.setName('Aside');
@@ -14,6 +17,99 @@ let service: Service;
 let closing = false;
 let uiState: string | null = null;
 let uiDirty = false;
+const system = new SystemAssistant();
+let panel: BrowserWindow | undefined;
+let bubble: BrowserWindow | undefined;
+let tray: Tray | undefined;
+let panelId: string | undefined;
+let currentSelection: SystemSelection | undefined;
+const trustedWindows = new Set<BrowserWindow>();
+
+function trusted(event: Electron.IpcMainEvent | Electron.IpcMainInvokeEvent) {
+  return [...trustedWindows].some(view => !view.isDestroyed() && event.sender === view.webContents && event.senderFrame === view.webContents.mainFrame);
+}
+function broadcast(event: DesktopEvent) {
+  for (const view of trustedWindows) if (!view.isDestroyed()) view.webContents.send('aside:event', event);
+}
+function loadSurface(view: BrowserWindow, surface: string) {
+  if (process.env.ASIDE_DEV_URL) void view.loadURL(`${process.env.ASIDE_DEV_URL}/?surface=${surface}`);
+  else void view.loadFile(join(__dirname, '../../dist/index.html'), { query: { surface } });
+}
+function secureWindow(view: BrowserWindow) {
+  trustedWindows.add(view);
+  view.on('closed', () => trustedWindows.delete(view));
+  view.webContents.setWindowOpenHandler(({ url }) => { external(url).catch(() => {}); return { action: 'deny' }; });
+  view.webContents.on('will-navigate', (event, url) => {
+    if (url === view.webContents.getURL()) return;
+    event.preventDefault(); external(url).catch(() => {});
+  });
+  view.webContents.on('did-finish-load', () => {
+    view.webContents.send('aside:event', { type: 'snapshot', snapshot: service.snapshot() });
+    if (view === panel && panelId) view.webContents.send('aside:event', { type: 'system-discussion', id: panelId });
+  });
+}
+function showPanel(id?: string) {
+  if (id && !service.store.state.conversations.some(item => item.id === id && (item.systemTarget || item.systemAssistant))) throw new Error('系统讨论不存在');
+  panelId = id ?? panelId;
+  if (!panel) {
+    panel = new BrowserWindow({
+      width: 440, height: 690, minWidth: 390, minHeight: 450, show: false, type: 'panel',
+      title: 'Aside · 系统助手', titleBarStyle: 'hidden', alwaysOnTop: true,
+      backgroundColor: '#fafafa',
+      webPreferences: { preload: join(__dirname, 'preload.cjs'), contextIsolation: true, nodeIntegration: false, sandbox: true }
+    });
+    secureWindow(panel);
+    panel.on('close', event => { if (!closing) { event.preventDefault(); panel?.hide(); } });
+    panel.on('closed', () => { panel = undefined; });
+    loadSurface(panel, 'assistant');
+  }
+  bubble?.hide();
+  panel.show();
+  if (panelId) panel.webContents.send('aside:event', { type: 'system-discussion', id: panelId });
+}
+async function captureDiscussion() {
+  const target = await system.capture();
+  const conversation = await service.createSystemDiscussion(target);
+  showPanel(conversation.id); return conversation;
+}
+function selectionBubble(selection?: SystemSelection) {
+  currentSelection = selection;
+  service.publish();
+  if (!system.status.enabled || !selection?.bounds || panel?.isVisible()) { bubble?.hide(); return; }
+  if (!bubble) {
+    bubble = new BrowserWindow({
+      width: 106, height: 38, show: false, frame: false, transparent: true,
+      focusable: false, alwaysOnTop: true, skipTaskbar: true, resizable: false,
+      webPreferences: { preload: join(__dirname, 'preload.cjs'), contextIsolation: true, nodeIntegration: false, sandbox: true }
+    });
+    secureWindow(bubble); loadSurface(bubble, 'bubble');
+    bubble.on('closed', () => { bubble = undefined; });
+  }
+  const { bounds } = selection;
+  const area = screen.getDisplayNearestPoint({ x: Math.round(bounds.x), y: Math.round(bounds.y) }).workArea;
+  bubble.setPosition(Math.round(Math.max(area.x, Math.min(bounds.x + bounds.width, area.x + area.width - 106))),
+    Math.round(Math.max(area.y, Math.min(bounds.y + bounds.height + 5, area.y + area.height - 38))));
+  bubble.showInactive();
+}
+async function enableSystem(enabled: boolean) {
+  const status = await system.enable(enabled);
+  globalShortcut.unregister('CommandOrControl+Shift+Enter');
+  if (enabled && !globalShortcut.register('CommandOrControl+Shift+Enter', () => {
+    void captureDiscussion().catch(error => { broadcast({ type: 'notice', text: error.message }); showPanel(); });
+  })) status.error = '⌘⇧Enter 已被其他应用占用，请通过菜单栏使用';
+  if (!enabled) { bubble?.hide(); panel?.hide(); }
+  service.publish(); return status;
+}
+async function openDocument(path: string) {
+  if (/\.(docx|xlsx|pptx)$/i.test(path)) {
+    const error = await shell.openPath(path);
+    if (error) throw new Error(error);
+    await enableSystem(true);
+    return null;
+  }
+  const workspace = await service.addWorkspace(dirname(path));
+  return service.openDocument(workspace.id, path);
+}
 
 function flushUI() {
   if (!uiDirty || uiState === null) return;
@@ -38,7 +134,7 @@ function registerIPC() {
   // Acknowledge each UI snapshot in memory; synchronous disk I/O is only done at quit.
   ipcMain.on('aside:uiState', (event, input?: unknown) => {
     try {
-      if (!window || event.sender !== window.webContents || event.senderFrame !== window.webContents.mainFrame) throw new Error('IPC 来源无效');
+      if (!trusted(event) || event.sender !== window?.webContents) throw new Error('IPC 来源无效');
       if (input !== undefined) {
         if (typeof input !== 'string') throw new Error('UI 状态无效');
         const parsed = JSON.parse(input);
@@ -58,6 +154,36 @@ function registerIPC() {
     },
     createConversation: id => service.createConversation(id),
     createComment: input => service.createComment(input),
+    chooseDocument: async () => {
+      const result = await dialog.showOpenDialog(window!, { title: '打开文档', properties: ['openFile'], filters: [{ name: 'Office / CSV / HTML', extensions: ['docx', 'xlsx', 'pptx', 'csv', 'html', 'htm'] }] });
+      if (result.canceled) return null;
+      return openDocument(result.filePaths[0]);
+    },
+    openDocument: async input => openDocument(await safePath(input.workspaceId, input.path)),
+    document: input => service.documents.view(input.id, input.revision),
+    systemEnable: enabled => enableSystem(enabled === true),
+    systemRefresh: () => system.refresh(),
+    systemPermission: async () => {
+      const status = await system.permission();
+      if (!status.trusted) await shell.openExternal('x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility');
+      return status;
+    },
+    systemCapture: captureDiscussion,
+    systemCreate: () => service.createSystemDiscussion(),
+    systemDiscuss: async id => {
+      if (!currentSelection || currentSelection.id !== id || !system.status.enabled) throw new Error('选区已变化，请重新选择');
+      const target = currentSelection;
+      await system.pin(id);
+      const conversation = await service.createSystemDiscussion(target);
+      showPanel(conversation.id); return conversation;
+    },
+    systemShow: showPanel,
+    systemHide: () => panel?.hide(),
+    systemDraft: input => service.saveSystemDraft(input),
+    applySystemProposal: input => service.applySystemProposal(input),
+    createDocumentComment: input => service.createDocumentComment(input),
+    applyDocumentProposal: input => service.applyDocumentProposal(input),
+    restoreDocument: input => service.restoreDocument(input),
     deleteComment: async id => {
       const deleted = await service.deleteComment(id);
       if (uiState) {
@@ -121,7 +247,8 @@ function registerIPC() {
     openExternal: external
   };
   for (const [name, handler] of Object.entries(methods)) ipcMain.handle(`aside:${name}`, async (event, input) => {
-    if (event.sender !== window?.webContents || event.senderFrame !== window.webContents.mainFrame) throw new Error('IPC 来源无效');
+    if (!trusted(event)) throw new Error('IPC 来源无效');
+    if (event.sender === bubble?.webContents && !['snapshot', 'systemDiscuss'].includes(name)) throw new Error('悬浮入口不能调用此操作');
     return handler(input);
   });
 }
@@ -132,13 +259,8 @@ function createWindow() {
     backgroundColor: '#fafafa',
     webPreferences: { preload: join(__dirname, 'preload.cjs'), contextIsolation: true, nodeIntegration: false, sandbox: true }
   });
-  window.webContents.setWindowOpenHandler(({ url }) => { external(url).catch(() => {}); return { action: 'deny' }; });
-  window.webContents.on('will-navigate', (event, url) => {
-    if (url === window?.webContents.getURL()) return;
-    event.preventDefault(); external(url).catch(() => {});
-  });
+  secureWindow(window);
   window.webContents.session.setPermissionRequestHandler((_contents, _permission, callback) => callback(false));
-  window.webContents.on('did-finish-load', () => window?.webContents.send('aside:event', { type: 'snapshot', snapshot: service.snapshot() }));
   if (process.env.ASIDE_DEV_URL) void window.loadURL(process.env.ASIDE_DEV_URL);
   else void window.loadFile(join(__dirname, '../../dist/index.html'));
   window.on('closed', () => { window = undefined; });
@@ -148,11 +270,26 @@ app.whenReady().then(async () => {
   await store.load();
   try { uiState = readFileSync(join(app.getPath('userData'), 'ui-state.json'), 'utf8'); }
   catch (error: any) { if (error.code !== 'ENOENT') throw error; }
-  service = new Service(store);
+  service = new Service(store, system);
   await service.initialize();
-  service.on('event', event => { if (window && !window.isDestroyed()) window.webContents.send('aside:event', event); });
+  service.on('event', broadcast);
+  system.on('selection', selectionBubble);
+  system.on('status', () => service.publish());
+  // Start the native activation tracker before the floating panel takes focus.
+  if (process.platform === 'darwin') await enableSystem(true);
   service.on('open-url', url => external(url).catch(() => {}));
   registerIPC();
+  if (process.platform === 'darwin') {
+    tray = new Tray(nativeImage.createFromNamedImage('NSTouchBarComposeTemplate'));
+    tray.setToolTip('Aside · 系统助手');
+    tray.setContextMenu(Menu.buildFromTemplate([
+      { label: '讨论原应用选区  ⌘⇧Enter', click: () => { void enableSystem(true).then(captureDiscussion).catch(error => { broadcast({ type: 'notice', text: error.message }); showPanel(); }); } },
+      { label: '系统助手', click: () => showPanel() },
+      { label: '打开 Aside', click: () => { if (!window) createWindow(); window?.show(); } },
+      { label: '暂停选区跟随', click: () => { void enableSystem(false); } },
+      { type: 'separator' }, { role: 'quit' }
+    ]));
+  }
   Menu.setApplicationMenu(Menu.buildFromTemplate([
     { label: 'Aside', submenu: [{ role: 'about' }, { type: 'separator' }, { role: 'hide' }, { role: 'hideOthers' }, { role: 'unhide' }, { type: 'separator' }, { role: 'quit' }] },
     { label: '编辑', submenu: [{ role: 'undo' }, { role: 'redo' }, { type: 'separator' }, { role: 'cut' }, { role: 'copy' }, { role: 'paste' }, { role: 'selectAll' }] },
@@ -167,10 +304,11 @@ app.on('window-all-closed', () => { if (process.platform !== 'darwin') app.quit(
 app.on('before-quit', event => {
   if (closing || !service) return;
   event.preventDefault(); closing = true;
-  service.close().finally(() => {
+  service.close().then(() => {
+    system.close(); globalShortcut.unregisterAll(); tray?.destroy();
     try { session.defaultSession.flushStorageData(); }
     finally { app.quit(); }
-  });
+  }).catch(error => { closing = false; dialog.showErrorBox('Aside 保存未完成', error.message); });
 });
 app.on('will-quit', event => {
   // Commit the acknowledged UI snapshot after pagehide, independently of DOMStorage.
