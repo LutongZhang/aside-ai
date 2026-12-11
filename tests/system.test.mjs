@@ -6,8 +6,10 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { once } from 'node:events';
 const require = createRequire(import.meta.url);
+const XLSX = require('xlsx');
 const { Store } = require('../dist-desktop/desktop/store.cjs');
 const { Service } = require('../dist-desktop/desktop/service.cjs');
+const { discussionDirectory, discussionStatus, discussionTitle } = await import('../dist-desktop/shared/system-discussions.js');
 const target = (id = 'target-1') => ({ id, app: 'Word', bundleId: 'com.microsoft.Word', document: 'fixture.docx', text: '原文', adapter: 'word', label: '正文', capturedAt: 1, writable: true });
 async function fixture(work) {
   const directory = await mkdtemp(join(tmpdir(), 'aside-system-'));
@@ -159,6 +161,24 @@ async function fileFixture(work) {
   });
 }
 const waitTurn = async (service, conversation) => { while (conversation.activeTurn) await once(service, 'event'); };
+test('direct workbook edits pass a complete before/after patch to native sync; layout edits use full refresh', () => fileFixture(async ({ service, bridge, file }) => {
+  const book = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(book, XLSX.utils.aoa_to_sheet([['名称'], ['旧值']]), '数据');
+  XLSX.writeFile(book, file.path);
+  const requests = [];
+  bridge.refreshFile = async (_target, retry, sync) => { requests.push({ retry, sync }); return { status: 'refreshed', method: sync ? 'inPlace' : 'reopened' }; };
+  const conversation = await service.createSystemDiscussion();
+  await service.send({ id: conversation.id, text: 'EDIT_XLSX', mode: 'read' }); await waitTurn(service, conversation);
+  assert.deepEqual(requests[0], { retry: false, sync: { changes: [
+    { sheet: '数据', address: 'A2', before: { kind: 'text', value: '旧值' }, after: { kind: 'text', value: '新值' } }
+  ] } });
+  assert.equal(conversation.messages.at(-1).fileEdit.status, 'refreshed');
+  assert.equal(conversation.messages.at(-1).fileEdit.method, 'inPlace');
+  await service.send({ id: conversation.id, text: 'EDIT_XLSX_LAYOUT', mode: 'read' }); await waitTurn(service, conversation);
+  assert.equal(requests[1].sync, undefined);
+  assert.equal(conversation.messages.at(-1).fileEdit.status, 'refreshed');
+  assert.equal(conversation.messages.at(-1).fileEdit.method, 'reopened');
+}));
 test('ordinary assistant detects the whole workbook and directly edits an empty selected cell without apply', () => fileFixture(async ({ service, bridge, file, captured, calls, directory }) => {
   const conversation = await service.createSystemDiscussion();
   let refreshes = 0;
@@ -196,17 +216,63 @@ test('empty Office capture is valid; every turn rereads content, multiple ranges
   assert.deepEqual(conversation.systemFile.selection.ranges, file.selection.ranges);
   assert.equal(conversation.systemTarget.text, '');
 }));
-test('changing document directories resumes the same thread with the latest cwd', () => fileFixture(async ({ directory, service, file }) => {
+test('a restored discussion keeps its original document and resumes after returning to it', () => fileFixture(async ({ directory, service, file, bridge }) => {
   const conversation = await service.createSystemDiscussion();
   await service.send({ id: conversation.id, text: '解释', mode: 'read' }); await waitTurn(service, conversation);
-  const thread = conversation.threadId;
+  const thread = conversation.threadId, original = structuredClone(file), messages = conversation.messages.length;
+  bridge.returnFile = async target => { assert.equal(target.path, original.path); Object.assign(file, structuredClone(target)); };
   const next = join(directory, 'next'); await mkdir(next); file.path = join(next, 'new.xlsx'); await writeFile(file.path, '新文件');
-  await service.send({ id: conversation.id, text: '解释新文件', mode: 'read' }); await waitTurn(service, conversation);
+  await assert.rejects(service.send({ id: conversation.id, text: '解释新文件', mode: 'read' }), /回到原文/);
+  assert.equal(conversation.systemFile.path, original.path);
+  assert.equal(conversation.messages.length, messages);
+  let requests = (await readFile(join(directory, 'rpc.jsonl'), 'utf8')).trim().split('\n').map(JSON.parse);
+  assert.equal(requests.filter(item => item.method === 'turn/start').length, 1);
+  await service.returnSystemFile(conversation.id);
+  await service.send({ id: conversation.id, text: '继续解释原文件', mode: 'read' }); await waitTurn(service, conversation);
   assert.equal(conversation.threadId, thread);
-  assert.match(conversation.messages.at(-1).text, /新文件/);
-  const requests = (await readFile(join(directory, 'rpc.jsonl'), 'utf8')).trim().split('\n').map(JSON.parse);
-  assert.equal(requests.filter(item => item.method === 'thread/resume').at(-1).params.cwd, await realpath(next));
-  assert.ok(requests.some(item => item.method === 'thread/unsubscribe'));
+  assert.equal(conversation.error, undefined);
+  requests = (await readFile(join(directory, 'rpc.jsonl'), 'utf8')).trim().split('\n').map(JSON.parse);
+  assert.equal(requests.filter(item => item.method === 'turn/start').length, 2);
+  assert.equal(JSON.parse(requests.filter(item => item.method === 'turn/start').at(-1).params.input[0].text).document.path, original.path);
+}));
+test('directory searches topics and files, sorts activity, and reuses only matching captures', () => fixture(async ({ service, store }) => {
+  const file = fileContext('/tmp/report.xlsx'), selection = { ...target(), text: '', file };
+  const first = await service.createSystemDiscussion(selection);
+  await service.saveSystemDraft({ id: first.id, text: '继续追问' });
+  first.messages.push({ id: 'question', role: 'user', text: '单位改成 GB', createdAt: Date.now() + 100, status: 'completed' });
+  const second = await service.createSystemDiscussion({ ...selection, id: 'new-token', file: { ...file, selection: { ...file.selection, ranges: ['$G$3'] } } }, true);
+  const reused = await service.createSystemDiscussion({ ...selection, id: 'different-token', file: { ...file, capturedAt: 999 } }, true);
+  assert.equal(reused.id, first.id);
+  assert.notEqual(second.id, first.id);
+  assert.equal(store.state.systemDrafts[first.id], '继续追问');
+  const explicit = await service.createSystemDiscussion(selection);
+  assert.notEqual(explicit.id, first.id);
+  assert.equal(discussionTitle(first), '单位改成 GB');
+  assert.equal(discussionDirectory(store.state)[0].id, first.id);
+  assert.deepEqual(discussionDirectory(store.state, 'GB report').map(item => item.id), [first.id]);
+  assert.equal(discussionDirectory(store.state, '', '/tmp/other.xlsx').length, 0);
+  assert.equal(discussionStatus(first), '已完成');
+  first.activeTurn = 'running'; assert.equal(discussionStatus(first), '进行中');
+  first.activeTurn = undefined; first.error = '失败'; assert.equal(discussionStatus(first), '未完成');
+}));
+test('assistant view persists selection and positions, and deletion rolls back view on save failure', () => fixture(async ({ service, store, directory }) => {
+  const first = await service.createSystemDiscussion(), second = await service.createSystemDiscussion();
+  await service.saveSystemView({ selectedId: first.id, id: first.id, position: 128 });
+  await service.saveSystemView({ id: second.id, position: 256 });
+  const reload = new Store(directory); await reload.load();
+  assert.deepEqual(reload.state.systemView, { selectedId: first.id, positions: { [first.id]: 128, [second.id]: 256 } });
+  await assert.rejects(service.saveSystemView({ id: first.id, position: -1 }), /无效/);
+  const save = store.save.bind(store);
+  store.save = async () => { throw new Error('injected view save failure'); };
+  await assert.rejects(service.deleteConversation(first.id), /save failure/);
+  assert.equal(store.state.systemView.selectedId, first.id);
+  assert.equal(store.state.systemView.positions[first.id], 128);
+  store.save = save;
+  await service.deleteConversation(first.id);
+  assert.equal(store.state.systemView.selectedId, undefined);
+  assert.deepEqual(store.state.systemView.positions, { [second.id]: 256 });
+  await service.saveSystemView({ selectedId: second.id });
+  assert.equal(store.state.systemView.selectedId, second.id);
 }));
 test('document directory writer stays locked until Office refresh finishes; failures release it', () => fileFixture(async ({ service, bridge, file }) => {
   const first = await service.createSystemDiscussion(), second = await service.createSystemDiscussion();

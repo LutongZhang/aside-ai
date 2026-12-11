@@ -6,6 +6,7 @@ import { Store } from './store.cjs';
 import { Service } from './service.cjs';
 import { saveWorkspaceFile, workspacePath } from './files.cjs';
 import { forgetConversation, forgetDiscussion } from '../shared/discussions.js';
+import { discussionDirectory } from '../shared/system-discussions.js';
 import { SystemAssistant } from './system.cjs';
 import type { SystemSelection } from '../shared/system.js';
 import type { DesktopEvent } from '../shared/models.js';
@@ -20,6 +21,8 @@ let uiDirty = false;
 const system = new SystemAssistant();
 let panel: BrowserWindow | undefined;
 let bubble: BrowserWindow | undefined;
+let directory: BrowserWindow | undefined;
+let directoryPath: string | undefined;
 let tray: Tray | undefined;
 let panelId: string | undefined;
 let currentSelection: SystemSelection | undefined;
@@ -46,11 +49,16 @@ function secureWindow(view: BrowserWindow) {
   view.webContents.on('did-finish-load', () => {
     view.webContents.send('aside:event', { type: 'snapshot', snapshot: service.snapshot() });
     if (view === panel && panelId) view.webContents.send('aside:event', { type: 'system-discussion', id: panelId });
+    if (view === directory) view.webContents.send('aside:event', { type: 'system-directory', path: directoryPath });
   });
 }
-function showPanel(id?: string) {
+async function showPanel(id?: string) {
+  if (closing) return;
   if (id && !service.store.state.conversations.some(item => item.id === id && (item.systemTarget || item.systemAssistant))) throw new Error('系统讨论不存在');
-  panelId = id ?? panelId;
+  const previous = id ?? service.store.state.systemView?.selectedId ?? panelId;
+  panelId = discussionDirectory(service.store.state).find(item => item.id === previous)?.id ?? discussionDirectory(service.store.state)[0]?.id;
+  if (panelId) await service.saveSystemView({ selectedId: panelId });
+  if (closing) return;
   if (!panel) {
     panel = new BrowserWindow({
       width: 440, height: 690, minWidth: 390, minHeight: 450, show: false, type: 'panel',
@@ -64,18 +72,43 @@ function showPanel(id?: string) {
     loadSurface(panel, 'assistant');
   }
   bubble?.hide();
+  directory?.hide();
   panel.show();
+  panel.focus();
   if (panelId) panel.webContents.send('aside:event', { type: 'system-discussion', id: panelId });
+}
+async function showDirectory() {
+  if (closing) return;
+  directoryPath = (await system.fileContext().catch(() => undefined))?.path;
+  if (closing) return;
+  if (!directory) {
+    directory = new BrowserWindow({
+      width: 390, height: 620, show: false, frame: false, alwaysOnTop: true, skipTaskbar: true,
+      resizable: false, backgroundColor: '#fafbf8',
+      webPreferences: { preload: join(__dirname, 'preload.cjs'), contextIsolation: true, nodeIntegration: false, sandbox: true }
+    });
+    secureWindow(directory);
+    directory.on('blur', () => directory?.hide());
+    directory.on('closed', () => { directory = undefined; });
+    loadSurface(directory, 'directory');
+  }
+  const bounds = tray?.getBounds() ?? screen.getCursorScreenPoint();
+  const area = screen.getDisplayNearestPoint({ x: bounds.x, y: bounds.y }).workArea;
+  directory.setSize(390, Math.min(620, area.height - 8));
+  directory.setPosition(Math.round(Math.max(area.x, Math.min(bounds.x - 195, area.x + area.width - 390))), area.y + 4);
+  bubble?.hide();
+  directory.show(); directory.focus();
+  directory.webContents.send('aside:event', { type: 'system-directory', path: directoryPath });
 }
 async function captureDiscussion() {
   const target = await system.capture();
-  const conversation = await service.createSystemDiscussion(target);
-  showPanel(conversation.id); return conversation;
+  const conversation = await service.createSystemDiscussion(target, true);
+  await showPanel(conversation.id); return conversation;
 }
 function selectionBubble(selection?: SystemSelection) {
   currentSelection = selection;
   service.publish();
-  if (!system.status.enabled || !selection?.bounds || panel?.isVisible()) { bubble?.hide(); return; }
+  if (!system.status.enabled || !selection?.bounds || panel?.isVisible() || directory?.isVisible()) { bubble?.hide(); return; }
   if (!bubble) {
     bubble = new BrowserWindow({
       width: 106, height: 38, show: false, frame: false, transparent: true,
@@ -170,12 +203,17 @@ function registerIPC() {
     },
     systemCapture: captureDiscussion,
     systemCreate: () => service.createSystemDiscussion(),
+    systemDirectory: showDirectory,
+    systemDirectoryHide: () => directory?.hide(),
+    systemView: input => service.saveSystemView(input),
+    systemReturn: id => service.returnSystemFile(id),
+    showMain: () => { directory?.hide(); if (!window) createWindow(); window?.show(); window?.focus(); },
     systemDiscuss: async id => {
       if (!currentSelection || currentSelection.id !== id || !system.status.enabled) throw new Error('选区已变化，请重新选择');
       const target = currentSelection;
       await system.pin(id);
-      const conversation = await service.createSystemDiscussion(target);
-      showPanel(conversation.id); return conversation;
+      const conversation = await service.createSystemDiscussion(target, true);
+      await showPanel(conversation.id); return conversation;
     },
     systemShow: showPanel,
     systemHide: () => panel?.hide(),
@@ -282,13 +320,16 @@ app.whenReady().then(async () => {
   if (process.platform === 'darwin') {
     tray = new Tray(nativeImage.createFromNamedImage('NSTouchBarComposeTemplate'));
     tray.setToolTip('Aside · 系统助手');
-    tray.setContextMenu(Menu.buildFromTemplate([
+    const trayMenu = Menu.buildFromTemplate([
+      { label: '我的讨论', click: () => { void showDirectory(); } },
       { label: '讨论原应用选区  ⌘⇧Enter', click: () => { void enableSystem(true).then(captureDiscussion).catch(error => { broadcast({ type: 'notice', text: error.message }); showPanel(); }); } },
-      { label: '系统助手', click: () => showPanel() },
+      { label: '系统助手', click: () => { void showPanel(); } },
       { label: '打开 Aside', click: () => { if (!window) createWindow(); window?.show(); } },
       { label: '暂停选区跟随', click: () => { void enableSystem(false); } },
       { type: 'separator' }, { role: 'quit' }
-    ]));
+    ]);
+    tray.on('click', () => { if (directory?.isVisible()) directory.hide(); else void showDirectory(); });
+    tray.on('right-click', () => { directory?.hide(); tray?.popUpContextMenu(trayMenu); });
   }
   Menu.setApplicationMenu(Menu.buildFromTemplate([
     { label: 'Aside', submenu: [{ role: 'about' }, { type: 'separator' }, { role: 'hide' }, { role: 'hideOthers' }, { role: 'unhide' }, { type: 'separator' }, { role: 'quit' }] },

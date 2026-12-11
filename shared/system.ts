@@ -9,10 +9,18 @@ export type SystemFileContext = {
     offset?: number; length?: number; type?: string;
   };
 };
-export type SystemFileEdit = {
-  path: string; changed: boolean; status: 'unchanged' | 'refreshed' | 'pending' | 'error';
+export type SystemFileRefresh = {
+  status: 'refreshed' | 'pending';
+  method?: 'inPlace' | 'reopened' | 'closed';
   error?: string;
 };
+export type SystemFileEdit = {
+  path: string; changed: boolean; status: 'unchanged' | 'refreshed' | 'pending' | 'error';
+  method?: SystemFileRefresh['method']; error?: string;
+};
+export type ExcelCellValue = { kind: 'empty' } | { kind: 'text' | 'formula'; value: string }
+  | { kind: 'number'; value: number } | { kind: 'boolean'; value: boolean };
+export type ExcelSync = { changes: { sheet: string; address: string; before: ExcelCellValue; after: ExcelCellValue }[] };
 export type SystemSelection = {
   id: string; app: string; bundleId: string; document: string; text: string;
   adapter: 'accessibility' | 'word' | 'excel' | 'powerpoint';
@@ -34,5 +42,6 @@ export interface SystemBridge {
   capture(): Promise<SystemSelection>;
   apply(target: SystemSelection, replacement: string): Promise<void>;
   fileContext(target?: SystemFileContext, save?: boolean): Promise<SystemFileContext | undefined>;
-  refreshFile(target: SystemFileContext, retry?: boolean): Promise<{ status: 'refreshed' | 'pending'; error?: string }>;
+  refreshFile(target: SystemFileContext, retry?: boolean, sync?: ExcelSync): Promise<SystemFileRefresh>;
+  returnFile(target: SystemFileContext): Promise<void>;
 }

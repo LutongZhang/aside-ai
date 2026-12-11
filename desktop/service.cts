@@ -3,13 +3,15 @@ import { createHash, randomUUID } from 'node:crypto';
 import { createReadStream } from 'node:fs';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { access, mkdir, realpath, stat } from 'node:fs/promises';
+import { access, mkdir, readFile, realpath, stat } from 'node:fs/promises';
 import { dirname, isAbsolute, join } from 'node:path';
 import { CodexRPC, type RpcMessage } from './rpc.cjs';
 import { codexEnvironment } from './environment.cjs';
 import { Store } from './store.cjs';
 import { Documents, DocumentConflict } from './documents.cjs';
 import { officeNamespaces, restoreOfficeNamespaces } from './office-package.cjs';
+import { excelSync } from './excel-sync.cjs';
+import { discussionDirectory, isSystemDiscussion, sameSystemSelection } from '../shared/system-discussions.js';
 import type { SystemBridge, SystemSelection, SystemFileContext, SystemFileEdit } from '../shared/system.js';
 import { parentSnapshot } from './context.cjs';
 import type { DocumentSelection, DocumentTarget } from '../shared/documents.js';
@@ -23,7 +25,7 @@ const policy = (mode: Mode, cwd: string, extraRoots: string[] = []) => mode === 
   ? { type: 'readOnly', networkAccess: false }
   : { type: 'workspaceWrite', writableRoots: [cwd, ...extraRoots], networkAccess: false, excludeTmpdirEnvVar: true, excludeSlashTmp: true };
 const truncate = (text: string) => text.length > 1000000 ? `${text.slice(0, 1000000)}\n[输出超过 1 MB，已截断]` : text;
-type TurnTask = { rpc?: CodexRPC; turnId?: string; userId?: string; syncedTurnIds?: string[]; rewrite?: RewriteTarget; documentTarget?: DocumentTarget; systemTarget?: SystemSelection; fileContext?: SystemFileContext; namespaces?: Awaited<ReturnType<typeof officeNamespaces>>; scratch?: string; fingerprint?: string; writer?: string; finishing?: Promise<void>; cwd?: string; regenerate?: string; responses?: Map<string, string>; prepared: Promise<void> };
+type TurnTask = { rpc?: CodexRPC; turnId?: string; userId?: string; syncedTurnIds?: string[]; rewrite?: RewriteTarget; documentTarget?: DocumentTarget; systemTarget?: SystemSelection; fileContext?: SystemFileContext; excelBefore?: Buffer; namespaces?: Awaited<ReturnType<typeof officeNamespaces>>; scratch?: string; fingerprint?: string; writer?: string; finishing?: Promise<void>; cwd?: string; regenerate?: string; responses?: Map<string, string>; prepared: Promise<void> };
 async function fingerprint(path: string) {
   const hash = createHash('sha256');
   for await (const bytes of createReadStream(path)) hash.update(bytes);
@@ -233,9 +235,13 @@ export class Service extends EventEmitter {
       } finally { this.writing.delete(comment.workspaceId); }
     });
   }
-  async createSystemDiscussion(target?: SystemSelection) {
+  async createSystemDiscussion(target?: SystemSelection, reuse = false) {
     if (target && (!this.system || (!target.file && !target.text?.trim()))) throw new Error('没有可讨论的原应用选区');
-    // Every capture has its own Codex thread and immutable reference.
+    if (target && reuse) {
+      const existing = discussionDirectory(this.store.state).find(item => !this.deleting.has(item.id) && sameSystemSelection(item, target));
+      if (existing) return existing;
+    }
+    // Explicit creation keeps its own Codex thread and immutable reference.
     const conversation = await this.createConversation();
     conversation.systemAssistant = true;
     if (target) {
@@ -252,6 +258,26 @@ export class Service extends EventEmitter {
       (input.id !== '' && !this.store.state.conversations.some(item => item.id === input.id && (item.systemTarget || item.systemAssistant)))) throw new Error('草稿无效');
     (this.store.state.systemDrafts ??= {})[input.id] = input.text;
     await this.store.save();
+    this.publish();
+  }
+  async saveSystemView(input: { selectedId?: string; id?: string; position?: number }) {
+    return this.revise(async () => {
+      const valid = (id: string) => this.store.state.conversations.some(item => item.id === id && isSystemDiscussion(item) && !this.deleting.has(id));
+      if (!input || (input.selectedId !== undefined && !valid(input.selectedId)) ||
+          (input.id !== undefined && (!valid(input.id) || typeof input.position !== 'number' || !Number.isFinite(input.position) || input.position < 0))) throw new Error('讨论阅读状态无效');
+      const previous = this.store.state.systemView;
+      const next = { selectedId: previous?.selectedId, positions: { ...previous?.positions } };
+      if (input.selectedId !== undefined) next.selectedId = input.selectedId;
+      if (input.id !== undefined) next.positions[input.id] = input.position!;
+      this.store.state.systemView = next;
+      try { await this.store.save(); } catch (error) { this.store.state.systemView = previous; throw error; }
+      this.publish();
+    });
+  }
+  async returnSystemFile(id: string) {
+    const item = this.conversation(id), file = item.systemFile ?? item.systemTarget?.file;
+    if (!isSystemDiscussion(item) || !file || !this.system) throw new Error('这条讨论没有可返回的 Office 文件');
+    await this.system.returnFile(structuredClone(file));
   }
   async applySystemProposal(input: { conversationId: string; proposalId: string; mode: Mode }) {
     return this.revise(async () => {
@@ -341,11 +367,17 @@ export class Service extends EventEmitter {
           proposalIds: targets.flatMap(item => item.messages.flatMap(message => message.rewrite ? [message.rewrite.id] : message.documentProposal ? [message.documentProposal.id] : message.systemProposal ? [message.systemProposal.id] : []))
         };
         const oldDrafts = this.store.state.systemDrafts;
+        const oldView = this.store.state.systemView;
         if (oldDrafts) this.store.state.systemDrafts = Object.fromEntries(Object.entries(oldDrafts).filter(([id]) => !deleted.conversationIds.includes(id)));
+        if (oldView) this.store.state.systemView = {
+          selectedId: deleted.conversationIds.includes(oldView.selectedId ?? '') ? undefined : oldView.selectedId,
+          positions: Object.fromEntries(Object.entries(oldView.positions).filter(([id]) => !deleted.conversationIds.includes(id)))
+        };
         for (const record of [...records].reverse()) conversations.splice(record.index, 1);
         try { await this.store.save(); }
         catch (error) {
           this.store.state.systemDrafts = oldDrafts;
+          this.store.state.systemView = oldView;
           for (const record of records) conversations.splice(record.index, 0, record.item);
           this.publish(); throw error;
         }
@@ -496,7 +528,8 @@ export class Service extends EventEmitter {
         }
         const file = await this.system?.fileContext(conversation.systemFile ?? conversation.systemTarget?.file);
         if (this.busy.get(input.id) !== task || this.deleting.has(input.id)) throw new Error('本次文档任务已取消');
-        if (!file && conversation.systemFile) throw new Error('未读取到当前文档，本次未发送');
+        const boundFile = conversation.systemFile ?? conversation.systemTarget?.file;
+        if (boundFile && (!file || file.path !== boundFile.path || file.bundleId !== boundFile.bundleId)) throw new Error('当前文档与这条讨论的原文件不同，请点击「回到原文」后继续');
         if (file) {
           if (!isAbsolute(file.path) || !(await stat(file.path)).isFile()) throw new Error('Office 文档文件不存在');
           const workspace = await this.addWorkspace(dirname(file.path));
@@ -509,6 +542,7 @@ export class Service extends EventEmitter {
           task.fileContext = structuredClone(saved);
           task.fingerprint = await fingerprint(saved.path);
           task.namespaces = await officeNamespaces(saved.path);
+          if (saved.format === 'xlsx') task.excelBefore = await readFile(saved.path);
           task.scratch = await this.documents.discussionDirectory(conversation.id);
           if (this.busy.get(input.id) !== task || this.deleting.has(input.id)) throw new Error('本次文档任务已取消');
           task.systemTarget = undefined; task.responses = undefined;
@@ -622,7 +656,8 @@ export class Service extends EventEmitter {
     try {
       await restoreOfficeNamespaces(file.path, task.namespaces);
       const changed = await fingerprint(file.path) !== task.fingerprint;
-      result = changed ? { path: file.path, changed, ...await this.system!.refreshFile(file) }
+      const sync = changed && task.excelBefore ? excelSync(task.excelBefore, await readFile(file.path)) : undefined;
+      result = changed ? { path: file.path, changed, ...await this.system!.refreshFile(file, false, sync) }
         : { path: file.path, changed, status: 'unchanged' };
     } catch (error: any) {
       result = { path: file.path, changed: true, status: 'error', error: `文件刷新失败：${error.message}。请检查 Office 中的未保存内容后重新打开文件。` };

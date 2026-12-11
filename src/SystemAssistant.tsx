@@ -1,7 +1,8 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { Conversation, Message, Snapshot } from '../shared/models';
 import { blocks } from './blocks';
 import { Icon } from './Icon';
+import { discussionDirectory, discussionTitle } from '../shared/system-discussions';
 import './system.css';
 
 const api = window.aside;
@@ -30,12 +31,29 @@ export function SystemAssistant() {
   const [notice, setNotice] = useState('');
   const [sending, setSending] = useState(false);
   const reader = useRef<HTMLDivElement>(null);
-  const discussions = snapshot?.state.conversations.filter(item => item.systemTarget || item.systemAssistant) ?? [];
-  const conversation = discussions.find(item => item.id === selected) ?? discussions.at(-1);
+  const positions = useRef<Record<string, number>>({});
+  const pendingDrafts = useRef(new Map<string, number>());
+  const localDrafts = useRef<Record<string, string>>({});
+  const initialized = useRef(false);
+  const scrollTimer = useRef<ReturnType<typeof setTimeout>>();
+  const atBottom = useRef(true);
+  const discussions = snapshot ? discussionDirectory(snapshot.state) : [];
+  const conversation = discussions.find(item => item.id === selected) ?? discussions[0];
   const draftId = conversation?.id ?? '';
   const status = snapshot?.system;
   const ready = snapshot?.runtime.status === 'ready';
   const act = async (work: () => Promise<unknown>) => { try { await work(); } catch (error: any) { setNotice(error.message); } };
+  const saveDraft = async (id: string, text: string) => {
+    localDrafts.current[id] = text;
+    setDrafts(current => ({ ...current, [id]: text }));
+    pendingDrafts.current.set(id, (pendingDrafts.current.get(id) ?? 0) + 1);
+    try { await api!.systemDraft({ id, text }); }
+    finally {
+      const count = pendingDrafts.current.get(id)! - 1;
+      if (count) pendingDrafts.current.set(id, count); else pendingDrafts.current.delete(id);
+    }
+  };
+  const savePosition = (id: string) => api!.systemView({ id, position: positions.current[id] ?? 0 });
   const send = async () => {
     const raw = drafts[draftId] ?? '', text = raw.trim();
     if (!api || !ready || sending || conversation?.activeTurn || !text) return;
@@ -46,55 +64,89 @@ export function SystemAssistant() {
         target = await api.systemCreate();
         const id = target.id;
         setSelected(id);
-        setDrafts(current => ({ ...current, [id]: raw, '': '' }));
-        await api.systemDraft({ id, text: raw });
-        await api.systemDraft({ id: '', text: '' });
+        await api.systemShow(id);
+        await saveDraft(id, raw);
+        await saveDraft('', '');
       }
       const id = target.id;
       await api.send({ id, text, mode: 'read' });
-      setDrafts(current => {
-        if (current[id]?.trim() !== text) return current;
-        void act(() => api.systemDraft({ id, text: '' }));
-        return { ...current, [id]: '' };
-      });
+      if (localDrafts.current[id]?.trim() === text) await saveDraft(id, '');
     } catch (error: any) { setNotice(error.message); }
     finally { setSending(false); }
   };
   useEffect(() => {
     if (!api) return;
-    void api.snapshot().then(value => { setSnapshot(value); setDrafts(value.state.systemDrafts ?? {}); });
-    return api.subscribe(event => {
-      if (event.type === 'snapshot') setSnapshot(event.snapshot);
+    const receive = (value: Snapshot) => {
+      setSnapshot(value);
+      if (!initialized.current) {
+        initialized.current = true;
+        positions.current = { ...value.state.systemView?.positions };
+        setSelected(current => current ?? value.state.systemView?.selectedId);
+      }
+      const next = { ...value.state.systemDrafts };
+      for (const id of pendingDrafts.current.keys()) next[id] = localDrafts.current[id];
+      localDrafts.current = next; setDrafts(next);
+    };
+    const off = api.subscribe(event => {
+      if (event.type === 'snapshot') receive(event.snapshot);
       if (event.type === 'system-discussion') setSelected(event.id);
       if (event.type === 'notice') setNotice(event.text);
     });
+    void api.snapshot().then(receive);
+    return off;
   }, []);
-  useEffect(() => { reader.current?.scrollTo({ top: reader.current.scrollHeight }); }, [conversation?.id, conversation?.messages.at(-1)?.text]);
+  useLayoutEffect(() => {
+    const id = conversation?.id, view = reader.current;
+    if (!id || !view) return;
+    view.scrollTop = positions.current[id] ?? view.scrollHeight;
+    atBottom.current = view.scrollHeight - view.scrollTop - view.clientHeight < 40;
+    return () => {
+      clearTimeout(scrollTimer.current);
+      if (api && positions.current[id] !== undefined) void act(() => savePosition(id));
+    };
+  }, [conversation?.id]);
+  useEffect(() => {
+    const view = reader.current;
+    if (view && atBottom.current) view.scrollTop = view.scrollHeight;
+  }, [conversation?.messages.at(-1)?.text, conversation?.activeTurn]);
   return <div className="system-shell">
-    <header className="system-header"><span>Aside<span className="brand-period">.</span> <em>原文旁的助手</em></span><button title="收起助手" onClick={() => api && void api.systemHide()}><Icon name="close" size={16} /></button></header>
+    <header className="system-header"><span>Aside<span className="brand-period">.</span> <em>原文旁的助手</em></span><button title="收起助手" onClick={() => api && void act(async () => {
+      if (conversation) await savePosition(conversation.id);
+      await api.systemHide();
+    })}><Icon name="close" size={16} /></button></header>
     <div className="system-toolbar">
-      <select aria-label="独立讨论" value={conversation?.id ?? ''} onChange={event => setSelected(event.target.value)}>
-        {!discussions.length && <option value="">系统助手</option>}
-        {discussions.map(item => <option value={item.id} key={item.id}>{item.title}</option>)}
-      </select>
+      <span className="system-topic" title={conversation && discussionTitle(conversation)}>{conversation ? discussionTitle(conversation) : '系统助手'}</span>
+      <button className="system-history" onClick={() => api && void act(async () => {
+        if (conversation) await savePosition(conversation.id);
+        await api.systemDirectory();
+      })}><Icon name="menu" size={14} />我的讨论</button>
       <button title="新建讨论" disabled={!api || sending} onClick={async () => {
         if (!api || sending) return;
         setSending(true);
-        try { const created = await api.systemCreate(); setSelected(created.id); setNotice(''); }
+        try { const created = await api.systemCreate(); await api.systemShow(created.id); setSelected(created.id); setNotice(''); }
         catch (error: any) { setNotice(error.message); }
         finally { setSending(false); }
       }}><Icon name="plus" size={16} /></button>
     </div>
-    <div className="system-reader" ref={reader}>
+    <div className="system-reader" ref={reader} onScroll={event => {
+      const view = event.currentTarget, id = conversation?.id;
+      atBottom.current = view.scrollHeight - view.scrollTop - view.clientHeight < 40;
+      if (!id || !api) return;
+      positions.current[id] = view.scrollTop;
+      clearTimeout(scrollTimer.current);
+      scrollTimer.current = setTimeout(() => { void act(() => savePosition(id)); }, 250);
+    }}>
       {!status?.enabled && <section className="system-onboarding"><h2>在你工作的地方，讨论。</h2><p>直接在下方提问即可。启用系统助手后，Codex 会读取当前 Office 文件和选区，按你的要求直接编辑文档。</p><button className="primary" disabled={!api} onClick={() => api && void act(() => api.systemEnable(true))}>启用系统助手</button></section>}
       {status?.enabled && !status.trusted && !conversation?.systemFile && <section className="system-onboarding"><h2>在原应用中使用助手</h2><p>Office 通过自动化权限读取完整文件和当前选区。其他文字应用需要在 macOS「隐私与安全性 → 辅助功能」中授权 Aside。</p><button className="primary" onClick={() => api && void act(() => api.systemPermission())}>打开权限设置</button><button onClick={() => api && void act(() => api.systemRefresh())}>已授权，重新检查</button></section>}
       {status?.enabled && status.trusted && !conversation && <section className="system-onboarding"><h2>直接提问，或在原文旁讨论。</h2><p>在原应用选中内容后按 <kbd>⌘⇧Enter</kbd>。通用文字应用还可使用选区旁的「问 Aside」。</p><p>Word、Excel、PPT 支持完整文件上下文和直接编辑；Excel 可选择空单元格、多区域或整行整列。</p></section>}
-      {conversation?.systemFile ? <section className="system-reference"><div><strong>{conversation.systemFile.app}</strong><span>{conversation.systemFile.selection.label}</span></div><small title={conversation.systemFile.path}>{conversation.systemFile.path}</small>{conversation.systemFile.selection.text && <blockquote>{conversation.systemFile.selection.text}</blockquote>}<small>完整文件上下文 · 每次发送更新选区 · 直接编辑</small></section> : conversation?.systemTarget && <section className="system-reference"><div><strong>{conversation.systemTarget.app}</strong><span>{conversation.systemTarget.label}</span></div><small title={conversation.systemTarget.document}>{conversation.systemTarget.document}</small><blockquote>{conversation.systemTarget.text}</blockquote><small>固定的原文引用 · 每条讨论独立保留历史</small></section>}
+      {conversation?.systemFile ? <section className="system-reference"><div><strong>{conversation.systemFile.app}</strong><span>{conversation.systemFile.selection.label}</span></div><small title={conversation.systemFile.path}>{conversation.systemFile.path}</small>{conversation.systemFile.selection.text && <blockquote>{conversation.systemFile.selection.text}</blockquote>}<div className="system-reference-footer"><small>完整文件上下文 · 直接编辑</small><button onClick={() => api && void act(() => api.systemReturn(conversation.id))}>回到原文 <Icon name="locate" size={13} /></button></div></section> : conversation?.systemTarget && <section className="system-reference"><div><strong>{conversation.systemTarget.app}</strong><span>{conversation.systemTarget.label}</span></div><small title={conversation.systemTarget.document}>{conversation.systemTarget.document}</small><blockquote>{conversation.systemTarget.text}</blockquote><small>固定的原文引用 · 每条讨论独立保留历史</small></section>}
       {conversation?.messages.map(message => <article className={`system-message ${message.role}`} key={message.id}>
         <div className="system-message-label">{message.role === 'user' ? '你' : 'Aside'}{message.status === 'failed' || message.status === 'interrupted' ? ' · 未完成' : ''}</div>
         {message.role === 'user' ? <p>{message.text}</p> : blocks(message.text, message.id).map(block => <p className={block.kind} key={block.id}>{block.text}</p>)}
         <SystemProposalCard conversation={conversation} message={message} onError={setNotice} />
-        {message.fileEdit && <small className={message.fileEdit.error ? 'system-error' : 'system-file-result'}>{message.fileEdit.error ?? (message.fileEdit.changed ? '已修改文件 · Office 已同步' : '已读取文件 · 本轮未修改')}</small>}
+        {message.fileEdit && <small className={message.fileEdit.error ? 'system-error' : 'system-file-result'}>{message.fileEdit.error ?? (message.fileEdit.changed
+          ? ({ inPlace: '已修改文件 · 原窗口已同步', reopened: '已修改文件 · Office 已重新打开', closed: '已修改文件 · 原窗口已关闭' })[message.fileEdit.method!] ?? '已修改文件 · Office 已同步'
+          : '已读取文件 · 本轮未修改')}</small>}
       </article>)}
       {conversation?.activeTurn && <p className="system-working"><span className="status-dot" /> {conversation.systemFile ? 'Codex 正在处理文档…' : 'Codex 正在思考…'}</p>}
       {conversation?.error && <p className="system-error">{conversation.error}</p>}
@@ -112,8 +164,7 @@ export function SystemAssistant() {
         }
       }} onChange={event => {
         const text = event.target.value, id = draftId;
-        setDrafts(current => ({ ...current, [id]: text }));
-        if (api) void act(() => api.systemDraft({ id, text }));
+        if (api) void act(() => saveDraft(id, text));
       }} />
       <div><small>{conversation?.systemFile ? '直接修改当前文档 · Enter 发送' : conversation?.systemTarget?.adapter === 'accessibility' ? '建议由你确认后应用' : 'Enter 发送 · Shift+Enter 换行'}</small>{conversation?.activeTurn ? <button type="button" onClick={() => api && void act(() => api.interrupt(conversation.id))}>停止</button> : <button className="primary" disabled={!ready || sending || !drafts[draftId]?.trim()}>发送</button>}</div>
     </form>

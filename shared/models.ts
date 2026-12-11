@@ -41,6 +41,7 @@ export type State = {
   version: 2; workspaces: Workspace[]; conversations: Conversation[];
   documents?: DocumentRecord[];
   systemDrafts?: Record<string, string>;
+  systemView?: { selectedId?: string; positions: Record<string, number> };
   preferences: { model: string; effort: string; codexPath: string };
 };
 export type Question = {
@@ -88,6 +89,11 @@ export type DesktopAPI = {
   systemShow(id?: string): Promise<void>;
   systemHide(): Promise<void>;
   systemDraft(input: { id: string; text: string }): Promise<void>;
+  systemView(input: { selectedId?: string; id?: string; position?: number }): Promise<void>;
+  systemDirectory(): Promise<void>;
+  systemDirectoryHide(): Promise<void>;
+  systemReturn(id: string): Promise<void>;
+  showMain(): Promise<void>;
   applySystemProposal(input: { conversationId: string; proposalId: string; mode: Mode }): Promise<void>;
   createDocumentComment(input: { parentId: string; selection: DocumentSelection; revision: number }): Promise<Conversation>;
   applyDocumentProposal(input: { commentId: string; proposalId: string; mode: Mode }): Promise<DocumentView>;
@@ -115,5 +121,6 @@ export type DesktopAPI = {
 export type DesktopEvent =
   | { type: 'snapshot'; snapshot: Snapshot }
   | { type: 'system-discussion'; id: string }
+  | { type: 'system-directory'; path?: string }
   | { type: 'terminal'; text: string; running: boolean }
   | { type: 'notice'; text: string };

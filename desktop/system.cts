@@ -2,7 +2,7 @@ import { EventEmitter } from 'node:events';
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { join } from 'node:path';
-import type { SystemBridge, SystemSelection, SystemStatus, SystemFileContext } from '../shared/system.js';
+import type { SystemBridge, SystemSelection, SystemStatus, SystemFileContext, SystemFileRefresh, ExcelSync } from '../shared/system.js';
 
 export class SystemAssistant extends EventEmitter implements SystemBridge {
   status: SystemStatus = { supported: process.platform === 'darwin', enabled: false, trusted: false };
@@ -42,14 +42,14 @@ export class SystemAssistant extends EventEmitter implements SystemBridge {
     child.on('error', disconnected);
     child.on('exit', () => disconnected(new Error(`系统桥已停止${this.stderr ? `：${this.stderr}` : ''}`)));
   }
-  private request(method: string, params = {}): Promise<any> {
+  private request(method: string, params: Record<string, unknown> = {}): Promise<any> {
     this.start();
     const id = ++this.sequence;
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(id);
         reject(new Error(method === 'apply' ? '回写结果未确认，请检查原应用后重新选择' : '原应用响应超时，请重试'));
-      }, 15000);
+      }, method === 'refreshFile' && params.sync ? 75000 : 15000);
       this.pending.set(id, { resolve, reject, timer });
       this.child!.stdin.write(`${JSON.stringify({ id, method, params })}\n`, error => {
         if (error) { clearTimeout(timer); this.pending.delete(id); reject(error); }
@@ -94,8 +94,11 @@ export class SystemAssistant extends EventEmitter implements SystemBridge {
     }
     return (await this.request('fileContext', { target, save })) ?? undefined;
   }
-  async refreshFile(target: SystemFileContext, retry = false): Promise<{ status: 'refreshed' | 'pending'; error?: string }> {
-    return this.request('refreshFile', { target, retry });
+  async refreshFile(target: SystemFileContext, retry = false, sync?: ExcelSync): Promise<SystemFileRefresh> {
+    return this.request('refreshFile', { target, retry, sync });
+  }
+  async returnFile(target: SystemFileContext): Promise<void> {
+    await this.request('returnFile', { target });
   }
   async apply(target: SystemSelection, replacement: string) {
     if (!this.status.enabled) throw new Error('请先启用系统助手');

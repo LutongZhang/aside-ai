@@ -17,9 +17,9 @@ func string(_ e: AXUIElement, _ name: String) -> String { attr(e, name) as? Stri
 func quoted(_ s: String) -> String {
     "\"" + s.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"") + "\""
 }
-func script(_ source: String, writing: Bool = false) throws -> NSAppleEventDescriptor {
+func script(_ source: String, writing: Bool = false, timeout: Int = 5) throws -> NSAppleEventDescriptor {
     var error: NSDictionary?
-    guard let s = NSAppleScript(source: "with timeout of 5 seconds\n" + source + "\nend timeout") else { try fail("无法编译原生应用脚本") }
+    guard let s = NSAppleScript(source: "with timeout of \(timeout) seconds\n" + source + "\nend timeout") else { try fail("无法编译原生应用脚本") }
     let result = s.executeAndReturnError(&error)
     if let error {
         let code = error[NSAppleScript.errorNumber] as? Int ?? 0
@@ -220,9 +220,12 @@ final class Assistant {
                 result = ["trusted": AXIsProcessTrustedWithOptions(options)]
             case "capture": result = try capture()
             case "fileContext": result = try fileContext(params["target"] as? [String: Any], save: params["save"] as? Bool ?? false) as Any? ?? NSNull()
+            case "returnFile":
+                guard let target = params["target"] as? [String: Any] else { try fail("原文参数无效") }
+                try returnFile(target)
             case "refreshFile":
                 guard let target = params["target"] as? [String: Any] else { try fail("文档刷新参数无效") }
-                result = try refreshFile(target, retry: params["retry"] as? Bool ?? false)
+                result = try refreshFile(target, retry: params["retry"] as? Bool ?? false, sync: params["sync"] as? [String: Any])
             case "pin":
                 guard let token = params["id"] as? String, targets[token] != nil else { try fail("选区已变化，请重新选择") }
                 pinned.insert(token)
