@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import type { Snapshot } from '../shared/models';
 import { discussionDirectory, discussionLocation, discussionPath, discussionStatus, discussionTime, discussionTitle, fileName } from '../shared/system-discussions';
 import { Icon } from './Icon';
+import { shortcutLabel, shortcutValues } from '../shared/shortcuts';
 import './system.css';
 
 const api = window.aside;
@@ -64,7 +65,7 @@ export function SystemDirectory() {
           </span>
         </button>;
       })}</section>)}
-      {!matching.length && <div className="directory-empty"><Icon name="chat" size={28} /><p>{query ? '没有找到匹配的讨论' : current ? '当前文档还没有讨论' : '还没有讨论'}</p><small>{query ? '试试主题、文件名或选区' : '在原文选中内容，按 ⌘⇧Enter 开始'}</small></div>}
+      {!matching.length && <div className="directory-empty"><Icon name="chat" size={28} /><p>{query ? '没有找到匹配的讨论' : current ? '当前文档还没有讨论' : '还没有讨论'}</p><small>{query ? '试试主题、文件名或选区' : `在原文选中内容，按 ${shortcutLabel(snapshot?.shortcuts?.values.assistant ?? shortcutValues(snapshot?.state.preferences.shortcuts).assistant)} 开始`}</small></div>}
     </div>
     {notice && <div className="system-notice" role="status">{notice}</div>}
     <footer><button onClick={() => { setCurrent(false); setQuery(''); }}>查看所有讨论 <Icon name="chevron" size={13} /></button><button onClick={() => void act(() => api!.showMain())}>打开 Aside</button></footer>

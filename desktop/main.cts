@@ -1,15 +1,19 @@
 import { app, BrowserWindow, dialog, globalShortcut, ipcMain, Menu, nativeImage, screen, session, shell, Tray } from 'electron';
 import { dirname, join, resolve } from 'node:path';
 import { closeSync, fsyncSync, openSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
-import { readFile, readdir, stat, writeFile } from 'node:fs/promises';
+import { readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
 import { Store } from './store.cjs';
 import { Service } from './service.cjs';
 import { saveWorkspaceFile, workspacePath } from './files.cjs';
 import { forgetConversation, forgetDiscussion } from '../shared/discussions.js';
 import { discussionDirectory } from '../shared/system-discussions.js';
 import { SystemAssistant } from './system.cjs';
-import { captureRegion, screenshotPreview } from './screenshot.cjs';
-import type { SystemSelection } from '../shared/system.js';
+import { screenshotPreview } from './screenshot.cjs';
+import { ScreenshotDraft } from './screenshot-draft.cjs';
+import { ShortcutsManager } from './shortcuts.cjs';
+import { shortcutValues, shortcutLabel } from '../shared/shortcuts.js';
+import type { ScreenshotCommit, SystemSelection } from '../shared/system.js';
 import type { Conversation, DesktopEvent } from '../shared/models.js';
 
 if (process.env.ASIDE_DATA_DIR) app.setPath('userData', resolve(process.env.ASIDE_DATA_DIR));
@@ -23,12 +27,19 @@ const system = new SystemAssistant(join(app.getPath('userData'), 'window-context
 const screenshotDirectory = join(app.getPath('userData'), 'screenshots');
 let regionTask: Promise<Conversation | null> | undefined;
 let regionController: AbortController | undefined;
-let screenshotShortcutError: string | undefined;
+type ScreenshotSession = {
+  id: string; views: Map<BrowserWindow, ScreenshotDraft>; drafts: ScreenshotDraft[];
+  complete: (item: Conversation | null) => void; submitting?: Promise<void>; ended: boolean;
+};
+let screenshotSession: ScreenshotSession | undefined;
+let shortcuts: ShortcutsManager;
+let shortcutRecorder: Electron.WebContents | undefined;
 let panel: BrowserWindow | undefined;
 let bubble: BrowserWindow | undefined;
 let directory: BrowserWindow | undefined;
 let directoryPath: string | undefined;
 let tray: Tray | undefined;
+let trayMenu: Menu | undefined;
 let panelId: string | undefined;
 let currentSelection: SystemSelection | undefined;
 const openingSelections = new Map<string, Promise<Conversation>>();
@@ -46,7 +57,10 @@ function loadSurface(view: BrowserWindow, surface: string) {
 }
 function secureWindow(view: BrowserWindow) {
   trustedWindows.add(view);
-  view.on('closed', () => trustedWindows.delete(view));
+  view.on('closed', () => {
+    trustedWindows.delete(view);
+    if (shortcutRecorder?.isDestroyed()) shortcutRecorder = undefined;
+  });
   view.webContents.setWindowOpenHandler(({ url }) => { external(url).catch(() => {}); return { action: 'deny' }; });
   view.webContents.on('will-navigate', (event, url) => {
     if (url === view.webContents.getURL()) return;
@@ -54,6 +68,8 @@ function secureWindow(view: BrowserWindow) {
   });
   view.webContents.on('did-finish-load', () => {
     view.webContents.send('aside:event', { type: 'snapshot', snapshot: service.snapshot() });
+    const errors = Object.values(shortcuts.status.errors);
+    if (errors.length) view.webContents.send('aside:event', { type: 'notice', text: errors.join('；') });
     if (view === panel && panelId) view.webContents.send('aside:event', { type: 'system-discussion', id: panelId });
     if (view === directory) view.webContents.send('aside:event', { type: 'system-directory', path: directoryPath });
   });
@@ -117,7 +133,7 @@ async function captureDiscussion() {
   const target = await system.capture();
   return discussSelection(target.id);
 }
-function captureScreenRegion(): Promise<Conversation | null> {
+function captureScreenshot(): Promise<Conversation | null> {
   if (regionTask) return regionTask;
   if (closing) return Promise.resolve(null);
   const controller = new AbortController();
@@ -125,25 +141,101 @@ function captureScreenRegion(): Promise<Conversation | null> {
   const visible = [...trustedWindows].filter(view => !view.isDestroyed() && view.isVisible());
   const focused = BrowserWindow.getFocusedWindow();
   for (const view of visible) view.hide();
+  let complete!: ScreenshotSession['complete'];
+  const result = new Promise<Conversation | null>(resolve => { complete = resolve; });
+  const draftSession: ScreenshotSession = { id: randomUUID(), views: new Map(), drafts: [], complete, ended: false };
+  screenshotSession = draftSession;
+  const temporary = join(app.getPath('userData'), 'screenshot-drafts', draftSession.id);
+  const end = () => { if (!draftSession.submitting) complete(null); };
+  controller.signal.addEventListener('abort', end, { once: true });
   regionTask = (async () => {
-    let target: SystemSelection | undefined;
-    try { target = await captureRegion(screenshotDirectory, controller.signal); }
-    finally {
+    try {
+      const target = await system.captureWindow(temporary);
+      const bounds = target.visual?.bounds;
+      if (!target.visual?.images[0] || !bounds) throw new Error('未取得原窗口截图');
+      const display = screen.getDisplayMatching(bounds);
+      const source = { app: target.app, bundleId: target.bundleId, document: target.document, url: target.url,
+        text: target.visual.text, truncated: target.visual.truncated, filePath: target.visual.filePath };
+      const draft = new ScreenshotDraft(draftSession.id, await readFile(target.visual.images[0]), bounds, source, target);
+      draftSession.drafts = [draft];
+      if (controller.signal.aborted || closing) return null;
+      const view = new BrowserWindow({
+        ...display.bounds, show: false, frame: false, alwaysOnTop: true, skipTaskbar: true,
+        resizable: false, movable: false, hasShadow: false, backgroundColor: '#141619',
+        webPreferences: { preload: join(__dirname, 'preload.cjs'), contextIsolation: true, nodeIntegration: false, sandbox: true }
+      });
+      draftSession.views.set(view, draft);
+      view.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+      view.setAlwaysOnTop(true, 'screen-saver');
+      secureWindow(view);
+      view.on('closed', end);
+      view.webContents.on('render-process-gone', end);
+      view.webContents.once('did-fail-load', end);
+      view.once('ready-to-show', () => {
+        if (draftSession.ended || controller.signal.aborted || closing) return;
+        view.show(); view.focus();
+      });
+      loadSurface(view, 'screenshot');
+      return await result;
+    } finally {
+      draftSession.ended = true;
+      controller.signal.removeEventListener('abort', end);
+      screenshotSession = undefined;
       regionController = undefined;
+      for (const view of draftSession.views.keys()) if (!view.isDestroyed()) view.destroy();
+      await Promise.all(draftSession.drafts.map(draft => draft.cleanup()));
+      await rm(temporary, { recursive: true, force: true });
       if (!closing) {
         for (const view of visible) if (!view.isDestroyed() && view !== bubble) view.showInactive();
         if (focused && !focused.isDestroyed() && focused !== bubble) focused.focus();
       }
     }
-    if (!target || closing) return null;
-    const conversation = await service.createSystemDiscussion(target);
-    await showPanel(conversation.id);
-    return conversation;
   })().finally(() => { regionTask = undefined; });
   return regionTask;
 }
-function requestScreenRegion() {
-  void captureScreenRegion().catch(async error => {
+function screenshotEditor(event: Electron.IpcMainInvokeEvent) {
+  const active = screenshotSession;
+  const view = BrowserWindow.fromWebContents(event.sender);
+  const draft = view && active?.views.get(view);
+  if (!trusted(event) || !active || active.ended || !draft) throw new Error('截图编辑请求已失效');
+  return { active, draft };
+}
+function submitScreenshot(event: Electron.IpcMainInvokeEvent, input: ScreenshotCommit): Promise<void> {
+  const { active, draft } = screenshotEditor(event);
+  if (active.submitting) return active.submitting;
+  const work = (async () => {
+    const target = await draft.prepare(screenshotDirectory, input);
+    if (closing) { active.complete(null); return; }
+    let item: Conversation;
+    try { item = await service.submitScreenshot(target, input.question.trim()); }
+    catch (error) {
+      console.error('Unable to save screenshot discussion', error);
+      throw new Error('保存截图讨论失败，内容已保留，请重试');
+    }
+    draft.retain();
+    active.complete(item);
+    await regionTask;
+    if (closing) return;
+    await showPanel(item.id);
+    if (input.question.trim()) {
+      try {
+        await service.send({ id: item.id, text: input.question.trim() });
+        await service.saveSystemDraft({ id: item.id, text: '' }).catch(() => {});
+      } catch (error: any) {
+        const report = () => broadcast({ type: 'notice', text: `问题未发送，已保留草稿：${error.message}` });
+        if (panel?.webContents.isLoading()) panel.webContents.once('did-finish-load', report);
+        else report();
+      }
+    }
+  })().finally(() => {
+    active.submitting = undefined;
+    if (closing) active.complete(null);
+  });
+  active.submitting = work;
+  return work;
+}
+function requestScreenshot() {
+  void captureScreenshot().catch(async error => {
     await showPanel().catch(() => {});
     const report = () => broadcast({ type: 'notice', text: error.message });
     if (panel?.webContents.isLoading()) panel.webContents.once('did-finish-load', report);
@@ -190,10 +282,7 @@ function selectionBubble(selection?: SystemSelection) {
 }
 async function enableSystem(enabled: boolean) {
   const status = await system.enable(enabled);
-  globalShortcut.unregister('CommandOrControl+Shift+Enter');
-  if (enabled && !globalShortcut.register('CommandOrControl+Shift+Enter', () => {
-    void captureDiscussion().catch(error => { broadcast({ type: 'notice', text: error.message }); showPanel(); });
-  })) status.error = '⌘⇧Enter 已被其他应用占用，请通过菜单栏使用';
+  await shortcuts.setAssistantEnabled(status.enabled);
   if (!enabled) { bubble?.hide(); panel?.hide(); }
   service.publish(); return status;
 }
@@ -228,6 +317,18 @@ async function external(url: string) {
 }
 
 function registerIPC() {
+  ipcMain.handle('aside:screenshotSnapshot', event => screenshotEditor(event).draft.snapshot);
+  ipcMain.handle('aside:screenshotCommit', submitScreenshot);
+  ipcMain.handle('aside:screenshotCancel', event => {
+    const { active } = screenshotEditor(event);
+    if (active.submitting) throw new Error('正在发送截图，请稍候');
+    active.complete(null);
+  });
+  ipcMain.handle('aside:systemRecordShortcut', (event, enabled: unknown) => {
+    if (!trusted(event) || event.sender === bubble?.webContents || [...screenshotSession?.views.keys() ?? []].some(view => view.webContents === event.sender) || typeof enabled !== 'boolean') throw new Error('快捷键录制请求无效');
+    if (enabled) shortcutRecorder = event.sender;
+    else if (shortcutRecorder === event.sender) shortcutRecorder = undefined;
+  });
   // Acknowledge each UI snapshot in memory; synchronous disk I/O is only done at quit.
   ipcMain.on('aside:uiState', (event, input?: unknown) => {
     try {
@@ -259,6 +360,12 @@ function registerIPC() {
     openDocument: async input => openDocument(await safePath(input.workspaceId, input.path)),
     document: input => service.documents.view(input.id, input.revision),
     systemEnable: enabled => enableSystem(enabled === true),
+    systemShortcuts: async input => {
+      if (closing) throw new Error('Aside 正在退出');
+      if (process.platform !== 'darwin') throw new Error('系统助手快捷键目前仅支持 macOS');
+      await shortcuts.update(input);
+      updateMenus(); service.publish();
+    },
     systemRefresh: () => system.refresh(),
     systemPermission: async () => {
       const status = await system.permission();
@@ -266,11 +373,12 @@ function registerIPC() {
       return status;
     },
     systemCapture: captureDiscussion,
-    systemCaptureRegion: captureScreenRegion,
+    systemScreenshot: captureScreenshot,
+    systemFocus: input => service.saveSystemFocus(input),
     systemImage: id => {
       if (typeof id !== 'string') throw new Error('讨论无效');
       const target = service.store.state.conversations.find(item => item.id === id)?.systemTarget;
-      return screenshotPreview(screenshotDirectory, target);
+      return screenshotPreview([screenshotDirectory, join(app.getPath('userData'), 'window-context')], target);
     },
     systemCreate: () => service.createSystemDiscussion(),
     systemDirectory: showDirectory,
@@ -350,6 +458,7 @@ function registerIPC() {
   };
   for (const [name, handler] of Object.entries(methods)) ipcMain.handle(`aside:${name}`, async (event, input) => {
     if (!trusted(event)) throw new Error('IPC 来源无效');
+    if ([...screenshotSession?.views.keys() ?? []].some(view => view.webContents === event.sender)) throw new Error('截图浮层不能调用此操作');
     if (event.sender === bubble?.webContents && !['snapshot', 'systemDiscuss'].includes(name)) throw new Error('悬浮入口不能调用此操作');
     return handler(input);
   });
@@ -363,20 +472,62 @@ function createWindow() {
     webPreferences: { preload: join(__dirname, 'preload.cjs'), contextIsolation: true, nodeIntegration: false, sandbox: true }
   });
   secureWindow(window);
-  window.webContents.on('did-finish-load', () => {
-    if (screenshotShortcutError) window?.webContents.send('aside:event', { type: 'notice', text: screenshotShortcutError });
-  });
   window.webContents.session.setPermissionRequestHandler((_contents, _permission, callback) => callback(false));
   if (process.env.ASIDE_DEV_URL) void window.loadURL(process.env.ASIDE_DEV_URL);
   else void window.loadFile(join(__dirname, '../../dist/index.html'));
   window.on('closed', () => { window = undefined; });
 }
+async function showShortcutSettings() {
+  await showPanel();
+  if (!panel || regionController || closing) return;
+  const report = () => panel?.webContents.send('aside:event', { type: 'shortcut-settings' });
+  if (panel.webContents.isLoading()) panel.webContents.once('did-finish-load', report);
+  else report();
+}
+function updateMenus() {
+  const values = shortcuts.status.values;
+  trayMenu = Menu.buildFromTemplate([
+    { label: '我的讨论', click: () => { void showDirectory(); } },
+    { label: `讨论原应用选区  ${shortcutLabel(values.assistant, true)}`, click: () => { void enableSystem(true).then(captureDiscussion).catch(error => { broadcast({ type: 'notice', text: error.message }); showPanel(); }); } },
+    { label: '系统助手', click: () => { void showPanel(); } },
+    { label: `截图  ${shortcutLabel(values.screenshot, true)}`, click: requestScreenshot },
+    { label: '修改快捷键…', click: () => { void showShortcutSettings(); } },
+    { label: '打开 Aside', click: () => { if (!window) createWindow(); window?.show(); } },
+    { label: '暂停选区跟随', click: () => { void enableSystem(false); } },
+    { type: 'separator' }, { role: 'quit' }
+  ]);
+  Menu.setApplicationMenu(Menu.buildFromTemplate([
+    { label: 'Aside', submenu: [{ role: 'about' }, { type: 'separator' }, { role: 'hide' }, { role: 'hideOthers' }, { role: 'unhide' }, { type: 'separator' }, { role: 'quit' }] },
+    { label: '编辑', submenu: [{ role: 'undo' }, { role: 'redo' }, { type: 'separator' }, { role: 'cut' }, { role: 'copy' }, { role: 'paste' }, { role: 'selectAll' }] },
+    { label: '显示', submenu: [{ role: 'reload' }, { role: 'resetZoom' }, { role: 'zoomIn' }, { role: 'zoomOut' }, { role: 'togglefullscreen' }, ...(app.isPackaged ? [] : [{ role: 'toggleDevTools' as const }])] },
+    { label: '窗口', submenu: [{ role: 'minimize' }, { role: 'zoom' }, { role: 'front' }] },
+    { label: '助手', submenu: [
+      { label: `讨论原应用选区  ${shortcutLabel(values.assistant, true)}`, click: () => { void enableSystem(true).then(captureDiscussion).catch(error => { broadcast({ type: 'notice', text: error.message }); showPanel(); }); } },
+      { label: '系统助手', click: () => { void showPanel(); } },
+      { label: `截图  ${shortcutLabel(values.screenshot, true)}`, enabled: process.platform === 'darwin', click: requestScreenshot },
+      { label: '修改快捷键…', click: () => { void showShortcutSettings(); } }
+    ] }
+  ]));
+}
 app.whenReady().then(async () => {
   const store = new Store(app.getPath('userData'));
   await store.load();
+  await rm(join(app.getPath('userData'), 'screenshot-drafts'), { recursive: true, force: true });
   try { uiState = readFileSync(join(app.getPath('userData'), 'ui-state.json'), 'utf8'); }
   catch (error: any) { if (error.code !== 'ENOENT') throw error; }
-  service = new Service(store, system);
+  shortcuts = new ShortcutsManager(globalShortcut, shortcutValues(store.state.preferences.shortcuts), process.platform === 'darwin', (action, key) => {
+    if (shortcutRecorder && !shortcutRecorder.isDestroyed() && BrowserWindow.getFocusedWindow()?.webContents === shortcutRecorder) {
+      shortcutRecorder.send('aside:event', { type: 'shortcut-recorded', accelerator: key }); return;
+    }
+    if (action === 'screenshot') requestScreenshot();
+    else void captureDiscussion().catch(error => { broadcast({ type: 'notice', text: error.message }); showPanel(); });
+  }, async values => {
+    const previous = store.state.preferences.shortcuts;
+    store.state.preferences.shortcuts = { ...values };
+    try { await store.save(); }
+    catch (error) { store.state.preferences.shortcuts = previous; throw error; }
+  });
+  service = new Service(store, system, () => shortcuts.status);
   await service.initialize();
   service.on('event', broadcast);
   system.on('selection', selectionBubble);
@@ -386,33 +537,12 @@ app.whenReady().then(async () => {
   service.on('open-url', url => external(url).catch(() => {}));
   registerIPC();
   if (process.platform === 'darwin') {
-    if (!globalShortcut.register('CommandOrControl+Shift+2', requestScreenRegion)) {
-      screenshotShortcutError = '⌘⇧2 已被其他应用占用，请点击「截取区域」或通过菜单栏使用';
-    }
     tray = new Tray(nativeImage.createFromNamedImage('NSTouchBarComposeTemplate'));
     tray.setToolTip('Aside · 系统助手');
-    const trayMenu = Menu.buildFromTemplate([
-      { label: '我的讨论', click: () => { void showDirectory(); } },
-      { label: '讨论原应用选区  ⌘⇧Enter', click: () => { void enableSystem(true).then(captureDiscussion).catch(error => { broadcast({ type: 'notice', text: error.message }); showPanel(); }); } },
-      { label: '系统助手', click: () => { void showPanel(); } },
-      { label: '截取区域  ⌘⇧2', click: requestScreenRegion },
-      { label: '打开 Aside', click: () => { if (!window) createWindow(); window?.show(); } },
-      { label: '暂停选区跟随', click: () => { void enableSystem(false); } },
-      { type: 'separator' }, { role: 'quit' }
-    ]);
     tray.on('click', () => { if (directory?.isVisible()) directory.hide(); else void showDirectory(); });
-    tray.on('right-click', () => { directory?.hide(); tray?.popUpContextMenu(trayMenu); });
+    tray.on('right-click', () => { directory?.hide(); if (trayMenu) tray?.popUpContextMenu(trayMenu); });
   }
-  Menu.setApplicationMenu(Menu.buildFromTemplate([
-    { label: 'Aside', submenu: [{ role: 'about' }, { type: 'separator' }, { role: 'hide' }, { role: 'hideOthers' }, { role: 'unhide' }, { type: 'separator' }, { role: 'quit' }] },
-    { label: '编辑', submenu: [{ role: 'undo' }, { role: 'redo' }, { type: 'separator' }, { role: 'cut' }, { role: 'copy' }, { role: 'paste' }, { role: 'selectAll' }] },
-    { label: '显示', submenu: [{ role: 'reload' }, { role: 'resetZoom' }, { role: 'zoomIn' }, { role: 'zoomOut' }, { role: 'togglefullscreen' }, ...(app.isPackaged ? [] : [{ role: 'toggleDevTools' as const }])] },
-    { label: '窗口', submenu: [{ role: 'minimize' }, { role: 'zoom' }, { role: 'front' }] },
-    { label: '助手', submenu: [
-      { label: '系统助手', click: () => { void showPanel(); } },
-      { label: '截取区域', enabled: process.platform === 'darwin', click: requestScreenRegion }
-    ] }
-  ]));
+  updateMenus();
   createWindow();
   void service.connect().catch(() => {});
 }).catch(error => { dialog.showErrorBox('Aside 启动失败', error.message); app.quit(); });
@@ -422,7 +552,7 @@ app.on('before-quit', event => {
   if (closing || !service) return;
   event.preventDefault(); closing = true;
   regionController?.abort();
-  Promise.resolve(regionTask).catch(() => {}).then(() => service.close()).then(() => {
+  Promise.resolve(regionTask).catch(() => {}).then(() => shortcuts.flush()).then(() => service.close()).then(() => {
     system.close(); globalShortcut.unregisterAll(); tray?.destroy();
     try { session.defaultSession.flushStorageData(); }
     finally { app.quit(); }

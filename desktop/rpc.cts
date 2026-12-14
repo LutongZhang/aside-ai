@@ -16,7 +16,7 @@ export class CodexRPC extends EventEmitter {
   async start(executable: string, args: string[] = [], cwd?: string) {
     if (this.child) throw new Error('Codex 进程已经启动');
     this.stderr = '';
-    // Mode switches must not wait for Codex's idle cache to release an unsubscribed thread.
+    // Context changes release their thread before another connection resumes it.
     const child = spawn(executable, ['app-server', '--stdio', '-c', 'thread_unload_delay_secs=0', ...args], {
       cwd, env: codexEnvironment(executable),
       stdio: 'pipe'

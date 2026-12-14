@@ -99,7 +99,7 @@ final class Assistant {
     }
     func capture(office: Bool = true) throws -> [String: Any] {
         guard let app = NSWorkspace.shared.frontmostApplication, app.processIdentifier != ownPID,
-              app.processIdentifier != ProcessInfo.processInfo.processIdentifier else { try fail("请先在原应用中选中文字，再按 ⌘⇧Enter") }
+              app.processIdentifier != ProcessInfo.processInfo.processIdentifier else { try fail("请先回到原应用中选中文字，再打开助手") }
         let bundle = app.bundleIdentifier ?? ""
         if office && officeBundles.contains(bundle) {
             trackApplication()
@@ -118,7 +118,7 @@ final class Assistant {
             // Only the first explicit capture waits; monitoring keeps polling without blocking.
             Thread.sleep(forTimeInterval: max(0, ready.timeIntervalSinceNow))
             guard NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier else {
-                try fail("原应用已切换，请重新选中文字后按 ⌘⇧Enter")
+                try fail("原应用已切换，请重新选中文字后打开助手")
             }
         }
         let axApp = AXUIElementCreateApplication(app.processIdentifier)
@@ -304,6 +304,15 @@ final class Assistant {
                 let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
                 result = ["trusted": AXIsProcessTrustedWithOptions(options)]
             case "capture": result = try capture()
+            case "captureWindow":
+                ownPID = pid_t(params["pid"] as? Int ?? 0)
+                guard let directory = params["directory"] as? String else { try fail("窗口参数无效") }
+                let target = try captureWindow()
+                Task { @MainActor in
+                    do { self.output(["id": id, "result": try await self.visualContext(target, directory)]) }
+                    catch { self.output(["id": id, "error": (error as? Failure)?.message ?? error.localizedDescription]) }
+                }
+                return
             case "visualContext":
                 guard let target = params["target"] as? [String: Any], let directory = params["directory"] as? String else { try fail("窗口参数无效") }
                 Task { @MainActor in

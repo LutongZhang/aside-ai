@@ -1,6 +1,6 @@
 {
   "name": "aside",
-  "version": "0.5.8",
+  "version": "0.5.14",
   "description": "Aside desktop client for anchored AI discussions",
   "private": true,
   "type": "module",
@@ -29,11 +29,15 @@
       "!dist-desktop/native/module-cache/**/*",
       "package.json"
     ],
-    "asarUnpack": ["dist-desktop/native/aside-assistant"],
+    "asarUnpack": [
+      "dist-desktop/native/aside-assistant"
+    ],
     "mac": {
       "identity": "-",
       "hardenedRuntime": false,
-      "binaries": ["Contents/Resources/app.asar.unpacked/dist-desktop/native/aside-assistant"],
+      "binaries": [
+        "Contents/Resources/app.asar.unpacked/dist-desktop/native/aside-assistant"
+      ],
       "icon": "desktop/icon.icns",
       "category": "public.app-category.developer-tools",
       "extendInfo": {
@@ -58,6 +62,7 @@
     "fflate": "^0.8.4",
     "marked": "^18.4.0",
     "parse5": "^8.1.1",
+    "pngjs": "^7.0.0",
     "react": "18.3.1",
     "react-dom": "18.3.1",
     "xlsx": "https://cdn.sheetjs.com/xlsx-0.20.3/xlsx-0.20.3.tgz",
@@ -65,6 +70,7 @@
   },
   "devDependencies": {
     "@types/node": "^22.20.7",
+    "@types/pngjs": "^6.0.5",
     "@types/react": "^18.3.18",
     "@types/react-dom": "^18.3.5",
     "electron": "^45.6.1",

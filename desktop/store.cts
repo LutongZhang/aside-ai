@@ -21,6 +21,8 @@ export class Store {
         if (parsed.version !== 2 || !Array.isArray(parsed.workspaces) || !Array.isArray(parsed.conversations)) throw new Error('Invalid Aside state');
         this.state = parsed;
         for (const conversation of this.state.conversations) {
+          // Older clients persisted a UI mode; capability now follows the task context.
+          delete (conversation as typeof conversation & { mode?: unknown }).mode;
           if (conversation.activeTurn) conversation.error = '上次任务随 App 关闭而中断，可继续提问';
           delete conversation.activeTurn;
           for (const message of conversation.messages) if (message.status === 'streaming') message.status = 'interrupted';

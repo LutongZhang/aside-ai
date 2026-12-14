@@ -23,19 +23,23 @@ func windowIdentity(_ app: NSRunningApplication, _ ax: AXUIElement?) throws -> [
     // Without AX, never guess between a main window, another document and a popup.
     guard let info = matches.first, matches.count == 1,
           let id = info[kCGWindowNumber as String] as? Int, let started = app.launchDate else {
-        try fail("无法确定原应用窗口，请回到需要讨论的窗口后按 ⌘⇧Enter")
+        try fail("无法确定原应用窗口，请回到需要讨论的窗口后打开助手")
     }
     return ["id": id, "pid": Int(app.processIdentifier), "startedAt": started.timeIntervalSince1970 * 1000]
 }
-func readableWindow(_ window: AXUIElement) -> (String, Bool) {
+func readableWindow(_ window: AXUIElement) -> (String, Bool, Set<String>) {
     var pending = [window], visited = Set<CFHashCode>(), parts: [String] = [], unique = Set<String>(), length = 0
+    var urls = Set<String>()
     let deadline = Date().addingTimeInterval(2)
     // Bound AX traversal so an unresponsive or very large tree cannot stall the assistant.
     while let e = pending.popLast() {
         if !visited.insert(CFHash(e)).inserted { continue }
-        if visited.count > 500 || length >= 30000 || Date() > deadline { return (parts.joined(separator: "\n"), true) }
+        if visited.count > 500 || length >= 30000 || Date() > deadline { return (parts.joined(separator: "\n"), true, urls) }
         AXUIElementSetMessagingTimeout(e, 0.2)
         if string(e, kAXSubroleAttribute) == kAXSecureTextFieldSubrole { continue }
+        if string(e, kAXRoleAttribute) == "AXWebArea", let source = attr(e, "AXURL"),
+           let raw = (source as? URL)?.absoluteString ?? (source as? String),
+           let url = URL(string: raw), ["http", "https"].contains(url.scheme ?? "") { urls.insert(raw) }
         let value = string(e, kAXValueAttribute)
         let text = value.isEmpty ? string(e, kAXTitleAttribute) : value
         if !text.isEmpty, unique.insert(text).inserted {
@@ -45,9 +49,25 @@ func readableWindow(_ window: AXUIElement) -> (String, Bool) {
         }
         pending.append(contentsOf: ((attr(e, kAXChildrenAttribute) as? [AXUIElement]) ?? []).reversed())
     }
-    return (parts.joined(separator: "\n"), length > 30000)
+    return (parts.joined(separator: "\n"), length > 30000, urls)
 }
 extension Assistant {
+    func captureWindow() throws -> [String: Any] {
+        trackApplication()
+        guard let pid = lastExternal, let app = NSRunningApplication(processIdentifier: pid), !app.isTerminated,
+              pid != ownPID, app.bundleIdentifier != "dev.aside.desktop" else {
+            try fail("请先打开需要截图的原窗口，再使用「截图」")
+        }
+        let application = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(application, 0.2)
+        let ax = AXIsProcessTrusted() ? element(attr(application, kAXFocusedWindowAttribute)) : nil
+        let identity = try windowIdentity(app, ax)
+        let info = (CGWindowListCopyWindowInfo(.optionIncludingWindow, CGWindowID(identity["id"] as? Int ?? 0)) as? [[String: Any]])?.first
+        return ["id": UUID().uuidString, "app": app.localizedName ?? app.bundleIdentifier ?? "应用",
+                "bundleId": app.bundleIdentifier ?? "", "document": ax.map { string($0, kAXTitleAttribute) } ?? info?[kCGWindowName as String] as? String ?? "",
+                "text": "", "label": "原窗口截图", "adapter": "screenshot", "writable": false,
+                "capturedAt": Date().timeIntervalSince1970 * 1000, "window": identity]
+    }
     @MainActor func visualContext(_ input: [String: Any], _ directory: String) async throws -> [String: Any] {
         guard #available(macOS 14.0, *) else { try fail("窗口截图需要 macOS 14 或更高版本") }
         guard let identity = input["window"] as? [String: Any], let pid = identity["pid"] as? Int,
@@ -55,7 +75,7 @@ extension Assistant {
               let app = NSRunningApplication(processIdentifier: pid_t(pid)), !app.isTerminated,
               app.bundleIdentifier == input["bundleId"] as? String,
               app.launchDate.map({ abs($0.timeIntervalSince1970 * 1000 - started) < 1 }) == true else {
-            try fail("原应用已关闭或重启，请回到原窗口后按 ⌘⇧Enter")
+            try fail("原应用已关闭或重启，请回到原窗口后打开助手")
         }
         guard CGPreflightScreenCaptureAccess() else {
             CGRequestScreenCaptureAccess()
@@ -65,7 +85,7 @@ extension Assistant {
         guard let window = content.windows.first(where: {
             Int($0.windowID) == windowID && Int($0.owningApplication?.processID ?? 0) == pid
         }), window.isOnScreen, !window.frame.isEmpty else {
-            try fail("原窗口已关闭或最小化，请回到原窗口后按 ⌘⇧Enter")
+            try fail("原窗口已关闭或最小化，请回到原窗口后打开助手")
         }
         let filter = SCContentFilter(desktopIndependentWindow: window)
         let config = SCStreamConfiguration()
@@ -81,8 +101,10 @@ extension Assistant {
         try bytes.write(to: path, options: .atomic)
         var visual: [String: Any] = [
             "capturedAt": Date().timeIntervalSince1970 * 1000, "images": [path.path],
+            "scope": "window", "size": ["width": image.width, "height": image.height],
             "bounds": ["x": frame.minX, "y": frame.minY, "width": frame.width, "height": frame.height]
         ]
+        var result = input
         var ax = (input["id"] as? String).flatMap { targets[$0]?.window }
         if ax == nil, AXIsProcessTrusted() {
             let application = AXUIElementCreateApplication(pid_t(pid))
@@ -93,9 +115,10 @@ extension Assistant {
         }
         if let ax {
             AXUIElementSetMessagingTimeout(ax, 0.2)
-            let (text, truncated) = readableWindow(ax)
+            let (text, truncated, urls) = readableWindow(ax)
             if !text.isEmpty { visual["text"] = text }
             if truncated { visual["truncated"] = true }
+            if result["url"] == nil, urls.count == 1 { result["url"] = urls.first }
             // Only an actual AX document URL is a file identity; window titles are never paths.
             if let url = URL(string: string(ax, kAXDocumentAttribute)), url.isFileURL,
                FileManager.default.fileExists(atPath: url.path) { visual["filePath"] = url.path }
@@ -126,7 +149,6 @@ extension Assistant {
                 visual["images"] = [path.path, closePath.path]
             }
         }
-        var result = input
         if (result["document"] as? String ?? "").isEmpty { result["document"] = window.title ?? "" }
         result["visual"] = visual
         return result

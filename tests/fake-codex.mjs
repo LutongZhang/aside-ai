@@ -137,6 +137,10 @@ createInterface({ input: process.stdin }).on('line', line => {
       send({ method: 'item/commandExecution/outputDelta', params: { threadId, turnId, itemId: 'command-' + turnId, delta: 'partial output\n' } });
     }
     if (task.includes('WAIT')) return;
+    if (task.includes('APPROVAL')) {
+      send({ id: `approval-${turnId}`, method: 'item/commandExecution/requestApproval', params: { threadId, turnId, itemId: 'cmd', command: 'touch test.txt', reason: 'test approval' } });
+      return;
+    }
     if (params.outputSchema) {
       const context = JSON.parse(task);
       if (context.task === 'PARTIAL_RESPONSE') {
@@ -162,10 +166,6 @@ createInterface({ input: process.stdin }).on('line', line => {
           send({ method: 'turn/completed', params: { threadId, turn: { id: turnId, status: 'completed' } } });
         }, 25);
       }, 60);
-      return;
-    }
-    if (task.includes('APPROVAL')) {
-      send({ id: `approval-${turnId}`, method: 'item/commandExecution/requestApproval', params: { threadId, turnId, itemId: 'cmd', command: 'touch test.txt', reason: 'test approval' } });
       return;
     }
     send({ method: 'item/started', params: { threadId, turnId, item: { id: 'command-' + turnId, type: 'commandExecution', command: 'pwd', status: 'inProgress' } } });

@@ -16,6 +16,20 @@
 .system-reference small { display:block; color:#888; margin-top:6px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .system-reference blockquote { margin:12px 0; max-height:160px; overflow:auto; white-space:pre-wrap; font-size:13px; line-height:1.7; border-left:2px solid #abb4a5; padding-left:12px; }
 .system-screenshot { display:block; width:100%; max-height:260px; object-fit:contain; margin:12px 0; border-radius:6px; background:#fff; }
+.system-reference > .screenshot-preview { display:block; margin-top:12px; }
+.screenshot-canvas { display:block; width:100%; max-height:260px; background:#fff; border-radius:6px; cursor:crosshair; touch-action:none; user-select:none; }
+.screenshot-actions { display:flex; flex-wrap:wrap; align-items:center; gap:6px; margin-top:8px; }
+.screenshot-actions span { flex-basis:100%; color:#888; font-size:11px; }
+.screenshot-actions button, .screenshot-dialog header button { border:1px solid #d7ddcf; border-radius:6px; padding:5px 8px; color:#657758; background:#fafbf8; font-size:11px; }
+.screenshot-backdrop { position:fixed; inset:0; z-index:100; background:rgba(25,30,23,.65); display:flex; align-items:center; justify-content:center; padding:12px; }
+.screenshot-dialog { width:100%; max-height:calc(100vh - 24px); padding:14px; background:#fafafa; border-radius:12px; display:flex; flex-direction:column; gap:10px; overflow:auto; }
+.screenshot-dialog header { display:flex; align-items:center; justify-content:space-between; gap:10px; }
+.screenshot-zoom { max-height:calc(100vh - 240px); overflow:auto; }
+.screenshot-canvas.expanded { max-height:none; flex-shrink:0; }
+.screenshot-actions .screenshot-scale { flex-basis:auto; }
+.system-toolbar button[aria-label="截图"] { display:flex; align-items:center; gap:4px; font-size:11px; white-space:nowrap; color:#657758; }
+.system-reference .screenshot-dialog small { white-space:normal; line-height:1.6; }
+.system-message-focus { color:#a85c54; font-size:11px; }
 .system-reference > .system-reference-footer { align-items:center; margin-top:10px; }
 .system-reference-footer small { margin:0; }
 .system-reference-footer button { display:flex; gap:4px; align-items:center; border:0; background:none; color:#667f57; font-size:11px; white-space:nowrap; }

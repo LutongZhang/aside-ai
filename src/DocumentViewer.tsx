@@ -58,9 +58,9 @@ function previewHTML(view: DocumentView, nonce: string, scroll: number) {
   return '<!doctype html>' + parsed.documentElement.outerHTML;
 }
 
-export function DocumentViewer({ view, onDiscuss, onVersion, onRestore, onSave, onRefresh, writable }: {
+export function DocumentViewer({ view, onDiscuss, onVersion, onRestore, onSave, onRefresh }: {
   view: DocumentView; onDiscuss(selection: DocumentSelection): void; onVersion(revision: number): void;
-  onRestore(): void; onSave(): void; onRefresh(): void; writable: boolean;
+  onRestore(): void; onSave(): void; onRefresh(): void;
 }) {
   const [sheetId, setSheetId] = useState('');
   const [range, setRange] = useState('A1');
@@ -112,7 +112,7 @@ export function DocumentViewer({ view, onDiscuss, onVersion, onRestore, onSave, 
       <select aria-label="文档版本" value={view.revision} onChange={event => onVersion(Number(event.target.value))}>
         {[...view.document.versions].reverse().map(version => <option key={version.revision} value={version.revision}>v{version.revision}{version.revision === view.document.revision ? ' · 当前' : ' · 历史'} · {version.label}</option>)}
       </select>
-      {view.revision !== view.document.revision && <button disabled={!writable} onClick={onRestore}>恢复此版本</button>}
+      {view.revision !== view.document.revision && <button onClick={onRestore}>恢复此版本</button>}
       <button onClick={onRefresh} title="重新打开并导入外部修改">刷新</button><button onClick={onSave}>当前文件另存为</button>
     </div>
     <div className="document-selection">

@@ -42,8 +42,8 @@ async function withDocument(kind, run) {
 }
 function range(view, range, index = 0) { return { kind: 'range', sheetId: view.sheets[index].id, range }; }
 async function target(service, view, selection) { return service.documents.target(view.document.id, view.revision, selection); }
-async function propose(service, comment, replacement, mode = 'read') {
-  await service.send({ id: comment.id, text: 'DOC:' + replacement, mode });
+async function propose(service, comment, replacement) {
+  await service.send({ id: comment.id, text: 'DOC:' + replacement });
   while (comment.activeTurn) await once(service, 'event');
   assert.equal(comment.error, undefined);
   return comment.messages.at(-1).documentProposal;
@@ -156,8 +156,7 @@ test('external file edits are detected and reopening imports a new version', () 
 test('restoring a file creates another version and keeps every older snapshot', () => withDocument('csv', async ({ service, view, file, store }) => {
   const before = await readFile(file);
   await service.documents.apply(await target(service, view, range(view, 'B2')), '{"cells":[{"address":"B2","value":100}]}');
-  await assert.rejects(service.restoreDocument({ id: view.document.id, revision: 1, mode: 'read' }), /执行/);
-  const result = await service.restoreDocument({ id: view.document.id, revision: 1, mode: 'write' });
+  const result = await service.restoreDocument({ id: view.document.id, revision: 1 });
   assert.equal(result.revision, 3); assert.equal(result.document.versions.length, 3);
   assert.deepEqual(await readFile(file), before);
   const reloaded = new Store(store.directory); await reloaded.load();
@@ -175,30 +174,29 @@ test('failed state save rolls the file and revision back for a safe retry', () =
   await service.documents.apply(selection, '{"cells":[{"address":"B2","value":99}]}');
   assert.equal(service.documents.record(view.document.id).revision, 2);
 }));
-test('document discussions generate proposals through independent Codex threads and require write mode to apply', () => withDocument('csv', async ({ service, view, conversation, file }) => {
+test('document discussions generate proposals through independent Codex threads and apply directly', () => withDocument('csv', async ({ service, view, conversation, file }) => {
   await service.connect(fixture);
   const comment = await service.createDocumentComment({ parentId: conversation.id, revision: 1, selection: range(view, 'B2') });
   const before = await readFile(file);
   const proposal = await propose(service, comment, '{"cells":[{"address":"B2","value":123}]}');
   assert.ok(proposal); assert.deepEqual(await readFile(file), before);
-  await assert.rejects(service.applyDocumentProposal({ commentId: comment.id, proposalId: proposal.id, mode: 'read' }), /执行/);
-  await service.applyDocumentProposal({ commentId: comment.id, proposalId: proposal.id, mode: 'write' });
+  await service.applyDocumentProposal({ commentId: comment.id, proposalId: proposal.id });
   assert.equal(proposal.status, 'applied'); assert.equal(proposal.appliedRevision, 2);
   assert.equal((await service.documents.view(view.document.id)).sheets[0].cells.find(cell => cell.address === 'B2').value, 123);
 }));
 test('document tasks use isolated directories and do not release a real workspace writer lock', () => withDocument('csv', async ({ service, conversation, view, workspace }) => {
   await service.connect(fixture);
   const writer = await service.createConversation(workspace.id);
-  await service.send({ id: writer.id, text: 'WAIT', mode: 'write' });
+  await service.send({ id: writer.id, text: 'WAIT' });
   const a = await service.createDocumentComment({ parentId: conversation.id, revision: 1, selection: range(view, 'A2') });
   const b = await service.createDocumentComment({ parentId: conversation.id, revision: 1, selection: range(view, 'A3') });
-  await Promise.all([service.send({ id: a.id, text: 'WAIT', mode: 'write' }), service.send({ id: b.id, text: 'WAIT', mode: 'write' })]);
+  await Promise.all([service.send({ id: a.id, text: 'WAIT' }), service.send({ id: b.id, text: 'WAIT' })]);
   assert.notEqual(a.threadId, b.threadId);
   await service.interrupt(a.id);
   const blocked = await service.createConversation(workspace.id);
-  await assert.rejects(service.send({ id: blocked.id, text: 'hello', mode: 'write' }), /已有修改任务/);
+  await assert.rejects(service.send({ id: blocked.id, text: 'hello' }), /已有修改任务/);
   await service.interrupt(b.id); await service.interrupt(writer.id);
-  await propose(service, a, '{"cells":[{"address":"A2","value":"done"}]}', 'write');
+  await propose(service, a, '{"cells":[{"address":"A2","value":"done"}]}');
 }));
 test('document proposal remains retryable after a failed file/state transaction', () => withDocument('csv', async ({ service, store, conversation, view, file }) => {
   await service.connect(fixture);
@@ -206,12 +204,12 @@ test('document proposal remains retryable after a failed file/state transaction'
   const proposal = await propose(service, comment, '{"cells":[{"address":"B2","value":33}]}');
   const before = await readFile(file), save = store.save;
   store.save = () => Promise.reject(new Error('injected save failure'));
-  await assert.rejects(service.applyDocumentProposal({ commentId: comment.id, proposalId: proposal.id, mode: 'write' }), /save failure/);
+  await assert.rejects(service.applyDocumentProposal({ commentId: comment.id, proposalId: proposal.id }), /save failure/);
   assert.equal(proposal.status, 'ready');
   assert.equal(service.documents.record(view.document.id).revision, 1);
   assert.deepEqual(await readFile(file), before);
   store.save = save;
-  await service.applyDocumentProposal({ commentId: comment.id, proposalId: proposal.id, mode: 'write' });
+  await service.applyDocumentProposal({ commentId: comment.id, proposalId: proposal.id });
   assert.equal(proposal.status, 'applied'); assert.equal(proposal.appliedRevision, 2);
 }));
 test('chart titles can be edited without discarding worksheet or image resources', () => withDocument('xlsx', async ({ service, view, file }) => {

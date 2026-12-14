@@ -21,6 +21,18 @@ export type SystemFileEdit = {
 export type ExcelCellValue = { kind: 'empty' } | { kind: 'text' | 'formula'; value: string }
   | { kind: 'number'; value: number } | { kind: 'boolean'; value: boolean };
 export type ExcelSync = { changes: { sheet: string; address: string; before: ExcelCellValue; after: ExcelCellValue }[] };
+export type ScreenshotFocus = { x: number; y: number; width: number; height: number };
+export type ScreenshotWindow = {
+  app: string; bundleId: string; document: string; url?: string; text?: string;
+  truncated?: boolean; filePath?: string;
+};
+export type ScreenshotSnapshot = {
+  id: string; sourceId: string; image: string; size: { width: number; height: number };
+  scope: 'window' | 'region'; initialRegion?: ScreenshotFocus;
+};
+export type ScreenshotCommit = {
+  id: string; sourceId: string; region: ScreenshotFocus; focus: ScreenshotFocus[]; question: string;
+};
 export type SystemSelection = {
   id: string; app: string; bundleId: string; document: string; text: string;
   adapter: 'accessibility' | 'browser' | 'word' | 'excel' | 'powerpoint' | 'screenshot';
@@ -35,6 +47,10 @@ export type SystemSelection = {
     bounds?: { x: number; y: number; width: number; height: number };
     size?: { width: number; height: number };
     text?: string; truncated?: boolean; filePath?: string;
+    scope?: 'window' | 'region';
+    focus?: ScreenshotFocus[];
+    annotatedImage?: string;
+    sourceWindow?: ScreenshotWindow;
   };
 };
 export type SystemStatus = {

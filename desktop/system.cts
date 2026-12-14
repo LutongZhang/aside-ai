@@ -92,6 +92,12 @@ export class SystemAssistant extends EventEmitter implements SystemBridge {
     const selection = await this.request('pin', { id });
     return selection.window && !selection.page ? this.visualContext(selection) : selection;
   }
+  async captureWindow(root: string): Promise<SystemSelection> {
+    const directory = join(root, randomUUID());
+    await mkdir(directory, { recursive: true, mode: 0o700 });
+    try { return await this.request('captureWindow', { directory, pid: process.pid }); }
+    catch (error) { await rm(directory, { recursive: true, force: true }); throw error; }
+  }
   async visualContext(target: SystemSelection): Promise<SystemSelection> {
     if (!this.status.enabled) throw new Error('请先启用系统助手');
     const directory = join(this.imageDirectory, randomUUID());
