@@ -33,6 +33,7 @@ export function sameSystemSelection(item: Conversation, target: SystemSelection)
     return JSON.stringify(key(file.selection)) === JSON.stringify(key(target.file.selection));
   }
   const old = item.systemTarget;
+  if (old?.adapter === 'screenshot' || target.adapter === 'screenshot') return old?.adapter === target.adapter && old?.id === target.id;
   if (old?.window || target.window) {
     if (!old?.window || !target.window || JSON.stringify(old.window) !== JSON.stringify(target.window)) return false;
   }

@@ -30,6 +30,8 @@ export function SystemAssistant() {
   const [drafts, setDrafts] = useState<Record<string, string>>({});
   const [notice, setNotice] = useState('');
   const [sending, setSending] = useState(false);
+  const [capturing, setCapturing] = useState(false);
+  const [preview, setPreview] = useState<{ id: string; src?: string; error?: string }>();
   const reader = useRef<HTMLDivElement>(null);
   const composer = useRef<HTMLTextAreaElement>(null);
   const positions = useRef<Record<string, number>>({});
@@ -44,6 +46,7 @@ export function SystemAssistant() {
   const status = snapshot?.system;
   const ready = snapshot?.runtime.status === 'ready';
   const visual = conversation?.systemTarget?.visual;
+  const region = conversation?.systemTarget?.adapter === 'screenshot';
   const questions = visual
     ? ['解释这个界面', '这个报错是什么意思？', '接下来怎么做？', '总结当前内容']
     : ['这是谁？', '解释这段内容', '总结重点', '补充背景'];
@@ -114,6 +117,14 @@ export function SystemAssistant() {
     const view = reader.current;
     if (view && atBottom.current) view.scrollTop = view.scrollHeight;
   }, [conversation?.messages.at(-1)?.text, conversation?.activeTurn]);
+  useEffect(() => {
+    const id = conversation?.id;
+    if (!api || !region || !id) return;
+    let active = true;
+    void api.systemImage(id).then(src => { if (active) setPreview({ id, src }); },
+      error => { if (active) setPreview({ id, error: error.message }); });
+    return () => { active = false; };
+  }, [conversation?.id, region, visual?.images[0]]);
   return <div className="system-shell">
     <header className="system-header"><span>Aside<span className="brand-period">.</span> <em>原文旁的助手</em></span><button title="收起助手" onClick={() => api && void act(async () => {
       if (conversation) await savePosition(conversation.id);
@@ -125,6 +136,15 @@ export function SystemAssistant() {
         if (conversation) await savePosition(conversation.id);
         await api.systemDirectory();
       })}><Icon name="menu" size={14} />我的讨论</button>
+      <button title="截取区域（⌘⇧2，Esc 取消）" aria-label="截取区域" disabled={!api || capturing || sending} onClick={async () => {
+        if (!api || capturing) return;
+        setCapturing(true); setNotice('');
+        try {
+          const created = await api.systemCaptureRegion();
+          if (created) { setSelected(created.id); composer.current?.focus(); }
+        } catch (error: any) { setNotice(error.message); }
+        finally { setCapturing(false); }
+      }}><Icon name="capture" size={16} /></button>
       <button title="新建讨论" disabled={!api || sending} onClick={async () => {
         if (!api || sending) return;
         setSending(true);
@@ -141,10 +161,20 @@ export function SystemAssistant() {
       clearTimeout(scrollTimer.current);
       scrollTimer.current = setTimeout(() => { void act(() => savePosition(id)); }, 250);
     }}>
-      {!status?.enabled && <section className="system-onboarding"><h2>在你工作的地方，讨论。</h2><p>直接在下方提问即可。启用系统助手后，Codex 会读取当前 Office 文件和选区，按你的要求直接编辑文档。</p><button className="primary" disabled={!api} onClick={() => api && void act(() => api.systemEnable(true))}>启用系统助手</button></section>}
+      {!status?.enabled && !region && <section className="system-onboarding"><h2>在你工作的地方，讨论。</h2><p>直接在下方提问，或点击顶部截图按钮，拖选屏幕区域后提问。启用系统助手后，Codex 会读取当前 Office 文件和选区，按你的要求直接编辑文档。</p><button className="primary" disabled={!api} onClick={() => api && void act(() => api.systemEnable(true))}>启用系统助手</button></section>}
       {status?.enabled && !status.trusted && !conversation?.systemFile && !visual && <section className="system-onboarding"><h2>在原应用中使用助手</h2><p>Office 通过自动化权限读取完整文件和当前选区。其他文字应用需要辅助功能权限；读不到选文时，可通过屏幕录制权限提供原窗口截图。</p><button className="primary" onClick={() => api && void act(() => api.systemPermission())}>打开权限设置</button><button onClick={() => api && void act(() => api.systemRefresh())}>已授权，重新检查</button></section>}
       {status?.enabled && status.trusted && !conversation && <section className="system-onboarding"><h2>直接提问，或在原文旁讨论。</h2><p>在原应用中按 <kbd>⌘⇧Enter</kbd> 打开助手。网页选文提供正文；其他软件提供原窗口截图和可读文字，没有选文也可以提问。输入问题，或点选下方的问题再编辑，发送后开始回答。</p><p>Word、Excel、PPT 支持完整文件上下文和直接编辑；Excel 可选择空单元格、多区域或整行整列。</p></section>}
-      {conversation?.systemFile ? <section className="system-reference"><div><strong>{conversation.systemFile.app}</strong><span>{conversation.systemFile.selection.label}</span></div><small title={conversation.systemFile.path}>{conversation.systemFile.path}</small>{conversation.systemFile.selection.text && <blockquote>{conversation.systemFile.selection.text}</blockquote>}<div className="system-reference-footer"><small>完整文件上下文 · 直接编辑</small><button onClick={() => api && void act(() => api.systemReturn(conversation.id))}>回到原文 <Icon name="locate" size={13} /></button></div></section> : conversation?.systemTarget && <section className="system-reference"><div><strong>{conversation.systemTarget.app}</strong><span>{conversation.systemTarget.label}</span></div><small title={conversation.systemTarget.document}>{conversation.systemTarget.document}</small>{conversation.systemTarget.url && <small title={conversation.systemTarget.url}>{conversation.systemTarget.url}</small>}{conversation.systemTarget.text && <blockquote>{conversation.systemTarget.text}</blockquote>}<small>{visual ? `已捕获原窗口${visual.images.length > 1 ? '和选区近景' : ''} · 发送前更新` : conversation.systemTarget.adapter === 'browser' ? conversation.systemTarget.page ? '已读取网页正文 · 提问后按需查询' : '已保留选文 · 提问后按需查询' : '固定的原文引用 · 每条讨论独立保留历史'}</small>{visual && <small>截图时间：{new Date(visual.capturedAt).toLocaleTimeString()}{visual.filePath ? ' · 已识别原文件' : ''}</small>}</section>}
+      {conversation?.systemFile ? <section className="system-reference"><div><strong>{conversation.systemFile.app}</strong><span>{conversation.systemFile.selection.label}</span></div><small title={conversation.systemFile.path}>{conversation.systemFile.path}</small>{conversation.systemFile.selection.text && <blockquote>{conversation.systemFile.selection.text}</blockquote>}<div className="system-reference-footer"><small>完整文件上下文 · 直接编辑</small><button onClick={() => api && void act(() => api.systemReturn(conversation.id))}>回到原文 <Icon name="locate" size={13} /></button></div></section> : conversation?.systemTarget && <section className="system-reference">
+        <div><strong>{conversation.systemTarget.app}</strong><span>{conversation.systemTarget.label}</span></div>
+        <small title={conversation.systemTarget.document}>{conversation.systemTarget.document}</small>
+        {conversation.systemTarget.url && <small title={conversation.systemTarget.url}>{conversation.systemTarget.url}</small>}
+        {conversation.systemTarget.text && <blockquote>{conversation.systemTarget.text}</blockquote>}
+        {region && (preview?.id === conversation.id
+          ? preview.src ? <img className="system-screenshot" src={preview.src} alt="截取的屏幕区域" /> : <p className="system-error">{preview.error}</p>
+          : <small>正在读取截图…</small>)}
+        <small>{region ? '固定区域截图 · 输入问题后发送 · 可继续追问' : visual ? `已捕获原窗口${visual.images.length > 1 ? '和选区近景' : ''} · 发送前更新` : conversation.systemTarget.adapter === 'browser' ? conversation.systemTarget.page ? '已读取网页正文 · 提问后按需查询' : '已保留选文 · 提问后按需查询' : '固定的原文引用 · 每条讨论独立保留历史'}</small>
+        {visual && <small>截图时间：{new Date(visual.capturedAt).toLocaleString()}{visual.filePath ? ' · 已识别原文件' : ''}</small>}
+      </section>}
       {conversation?.messages.map(message => <article className={`system-message ${message.role}`} key={message.id}>
         <div className="system-message-label">{message.role === 'user' ? '你' : 'Aside'}{message.status === 'failed' || message.status === 'interrupted' ? ' · 未完成' : ''}</div>
         {message.role === 'user' ? <p>{message.text}</p> : blocks(message.text, message.id).map(block => <p className={block.kind} key={block.id}>{block.text}</p>)}

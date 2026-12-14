@@ -23,7 +23,7 @@ export type ExcelCellValue = { kind: 'empty' } | { kind: 'text' | 'formula'; val
 export type ExcelSync = { changes: { sheet: string; address: string; before: ExcelCellValue; after: ExcelCellValue }[] };
 export type SystemSelection = {
   id: string; app: string; bundleId: string; document: string; text: string;
-  adapter: 'accessibility' | 'browser' | 'word' | 'excel' | 'powerpoint';
+  adapter: 'accessibility' | 'browser' | 'word' | 'excel' | 'powerpoint' | 'screenshot';
   label: string; capturedAt: number; writable: boolean;
   url?: string;
   page?: { text: string; capturedAt: number };
@@ -32,7 +32,8 @@ export type SystemSelection = {
   window?: { id: number; pid: number; startedAt: number };
   visual?: {
     capturedAt: number; images: string[];
-    bounds: { x: number; y: number; width: number; height: number };
+    bounds?: { x: number; y: number; width: number; height: number };
+    size?: { width: number; height: number };
     text?: string; truncated?: boolean; filePath?: string;
   };
 };

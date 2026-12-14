@@ -438,6 +438,7 @@ export function App() {
       <button className="new-chat" onClick={() => void newConversation()}><Icon name="plus" size={16} /> 新对话 <kbd>⌘ N</kbd></button>
       <button className="open-document" disabled={!api} onClick={() => void openDocument()}><Icon name="file" size={16} /> 打开文档</button>
       <button className="system-open" disabled={!api} onClick={() => api && void run(() => api.systemShow())}><Icon name="chat" size={16} /> 系统助手 <kbd>⌘⇧Enter</kbd></button>
+      <button className="system-open" disabled={!api} onClick={() => api && void run(() => api.systemCaptureRegion())}><Icon name="capture" size={16} /> 截取区域 <kbd>⌘⇧2</kbd></button>
       <label className="search"><Icon name="search" size={14} /><input placeholder="搜索对话" aria-label="搜索对话" value={search} onChange={event => setSearch(event.target.value)} /><kbd>⌘ K</kbd></label>
       <div className="workspace-list">
         {state.workspaces.map(item => <div className="workspace-group" key={item.id}>

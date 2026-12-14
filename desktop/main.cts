@@ -8,6 +8,7 @@ import { saveWorkspaceFile, workspacePath } from './files.cjs';
 import { forgetConversation, forgetDiscussion } from '../shared/discussions.js';
 import { discussionDirectory } from '../shared/system-discussions.js';
 import { SystemAssistant } from './system.cjs';
+import { captureRegion, screenshotPreview } from './screenshot.cjs';
 import type { SystemSelection } from '../shared/system.js';
 import type { Conversation, DesktopEvent } from '../shared/models.js';
 
@@ -19,6 +20,10 @@ let closing = false;
 let uiState: string | null = null;
 let uiDirty = false;
 const system = new SystemAssistant(join(app.getPath('userData'), 'window-context'));
+const screenshotDirectory = join(app.getPath('userData'), 'screenshots');
+let regionTask: Promise<Conversation | null> | undefined;
+let regionController: AbortController | undefined;
+let screenshotShortcutError: string | undefined;
 let panel: BrowserWindow | undefined;
 let bubble: BrowserWindow | undefined;
 let directory: BrowserWindow | undefined;
@@ -54,12 +59,12 @@ function secureWindow(view: BrowserWindow) {
   });
 }
 async function showPanel(id?: string) {
-  if (closing) return;
+  if (closing || regionController) return;
   if (id && !service.store.state.conversations.some(item => item.id === id && (item.systemTarget || item.systemAssistant))) throw new Error('系统讨论不存在');
   const previous = id ?? service.store.state.systemView?.selectedId ?? panelId;
   panelId = discussionDirectory(service.store.state).find(item => item.id === previous)?.id ?? discussionDirectory(service.store.state)[0]?.id;
   if (panelId) await service.saveSystemView({ selectedId: panelId });
-  if (closing) return;
+  if (closing || regionController) return;
   if (!panel) {
     panel = new BrowserWindow({
       width: 440, height: 690, minWidth: 390, minHeight: 450, show: false, type: 'panel',
@@ -86,9 +91,9 @@ async function showPanel(id?: string) {
   if (panelId) panel.webContents.send('aside:event', { type: 'system-discussion', id: panelId });
 }
 async function showDirectory() {
-  if (closing) return;
+  if (closing || regionController) return;
   directoryPath = (await system.fileContext().catch(() => undefined))?.path;
-  if (closing) return;
+  if (closing || regionController) return;
   if (!directory) {
     directory = new BrowserWindow({
       width: 390, height: 620, show: false, frame: false, alwaysOnTop: true, skipTaskbar: true,
@@ -112,6 +117,39 @@ async function captureDiscussion() {
   const target = await system.capture();
   return discussSelection(target.id);
 }
+function captureScreenRegion(): Promise<Conversation | null> {
+  if (regionTask) return regionTask;
+  if (closing) return Promise.resolve(null);
+  const controller = new AbortController();
+  regionController = controller;
+  const visible = [...trustedWindows].filter(view => !view.isDestroyed() && view.isVisible());
+  const focused = BrowserWindow.getFocusedWindow();
+  for (const view of visible) view.hide();
+  regionTask = (async () => {
+    let target: SystemSelection | undefined;
+    try { target = await captureRegion(screenshotDirectory, controller.signal); }
+    finally {
+      regionController = undefined;
+      if (!closing) {
+        for (const view of visible) if (!view.isDestroyed() && view !== bubble) view.showInactive();
+        if (focused && !focused.isDestroyed() && focused !== bubble) focused.focus();
+      }
+    }
+    if (!target || closing) return null;
+    const conversation = await service.createSystemDiscussion(target);
+    await showPanel(conversation.id);
+    return conversation;
+  })().finally(() => { regionTask = undefined; });
+  return regionTask;
+}
+function requestScreenRegion() {
+  void captureScreenRegion().catch(async error => {
+    await showPanel().catch(() => {});
+    const report = () => broadcast({ type: 'notice', text: error.message });
+    if (panel?.webContents.isLoading()) panel.webContents.once('did-finish-load', report);
+    else report();
+  });
+}
 function discussSelection(id: string): Promise<Conversation> {
   const pending = openingSelections.get(id);
   if (pending) return pending;
@@ -134,7 +172,7 @@ function discussSelection(id: string): Promise<Conversation> {
 function selectionBubble(selection?: SystemSelection) {
   currentSelection = selection;
   service.publish();
-  if (!system.status.enabled || !selection?.bounds || panel?.isVisible() || directory?.isVisible()) { bubble?.hide(); return; }
+  if (regionController || !system.status.enabled || !selection?.bounds || panel?.isVisible() || directory?.isVisible()) { bubble?.hide(); return; }
   if (!bubble) {
     bubble = new BrowserWindow({
       width: 106, height: 38, show: false, frame: false, transparent: true,
@@ -228,12 +266,18 @@ function registerIPC() {
       return status;
     },
     systemCapture: captureDiscussion,
+    systemCaptureRegion: captureScreenRegion,
+    systemImage: id => {
+      if (typeof id !== 'string') throw new Error('讨论无效');
+      const target = service.store.state.conversations.find(item => item.id === id)?.systemTarget;
+      return screenshotPreview(screenshotDirectory, target);
+    },
     systemCreate: () => service.createSystemDiscussion(),
     systemDirectory: showDirectory,
     systemDirectoryHide: () => directory?.hide(),
     systemView: input => service.saveSystemView(input),
     systemReturn: id => service.returnSystemFile(id),
-    showMain: () => { directory?.hide(); if (!window) createWindow(); window?.show(); window?.focus(); },
+    showMain: () => { if (regionController) return; directory?.hide(); if (!window) createWindow(); window?.show(); window?.focus(); },
     systemDiscuss: discussSelection,
     systemShow: showPanel,
     systemHide: () => panel?.hide(),
@@ -311,6 +355,7 @@ function registerIPC() {
   });
 }
 function createWindow() {
+  if (regionController || closing) return;
   window = new BrowserWindow({
     width: 1420, height: 940, minWidth: 1060, minHeight: 650,
     title: 'Aside', titleBarStyle: 'hiddenInset', trafficLightPosition: { x: 18, y: 19 },
@@ -318,6 +363,9 @@ function createWindow() {
     webPreferences: { preload: join(__dirname, 'preload.cjs'), contextIsolation: true, nodeIntegration: false, sandbox: true }
   });
   secureWindow(window);
+  window.webContents.on('did-finish-load', () => {
+    if (screenshotShortcutError) window?.webContents.send('aside:event', { type: 'notice', text: screenshotShortcutError });
+  });
   window.webContents.session.setPermissionRequestHandler((_contents, _permission, callback) => callback(false));
   if (process.env.ASIDE_DEV_URL) void window.loadURL(process.env.ASIDE_DEV_URL);
   else void window.loadFile(join(__dirname, '../../dist/index.html'));
@@ -338,12 +386,16 @@ app.whenReady().then(async () => {
   service.on('open-url', url => external(url).catch(() => {}));
   registerIPC();
   if (process.platform === 'darwin') {
+    if (!globalShortcut.register('CommandOrControl+Shift+2', requestScreenRegion)) {
+      screenshotShortcutError = '⌘⇧2 已被其他应用占用，请点击「截取区域」或通过菜单栏使用';
+    }
     tray = new Tray(nativeImage.createFromNamedImage('NSTouchBarComposeTemplate'));
     tray.setToolTip('Aside · 系统助手');
     const trayMenu = Menu.buildFromTemplate([
       { label: '我的讨论', click: () => { void showDirectory(); } },
       { label: '讨论原应用选区  ⌘⇧Enter', click: () => { void enableSystem(true).then(captureDiscussion).catch(error => { broadcast({ type: 'notice', text: error.message }); showPanel(); }); } },
       { label: '系统助手', click: () => { void showPanel(); } },
+      { label: '截取区域  ⌘⇧2', click: requestScreenRegion },
       { label: '打开 Aside', click: () => { if (!window) createWindow(); window?.show(); } },
       { label: '暂停选区跟随', click: () => { void enableSystem(false); } },
       { type: 'separator' }, { role: 'quit' }
@@ -355,17 +407,22 @@ app.whenReady().then(async () => {
     { label: 'Aside', submenu: [{ role: 'about' }, { type: 'separator' }, { role: 'hide' }, { role: 'hideOthers' }, { role: 'unhide' }, { type: 'separator' }, { role: 'quit' }] },
     { label: '编辑', submenu: [{ role: 'undo' }, { role: 'redo' }, { type: 'separator' }, { role: 'cut' }, { role: 'copy' }, { role: 'paste' }, { role: 'selectAll' }] },
     { label: '显示', submenu: [{ role: 'reload' }, { role: 'resetZoom' }, { role: 'zoomIn' }, { role: 'zoomOut' }, { role: 'togglefullscreen' }, ...(app.isPackaged ? [] : [{ role: 'toggleDevTools' as const }])] },
-    { label: '窗口', submenu: [{ role: 'minimize' }, { role: 'zoom' }, { role: 'front' }] }
+    { label: '窗口', submenu: [{ role: 'minimize' }, { role: 'zoom' }, { role: 'front' }] },
+    { label: '助手', submenu: [
+      { label: '系统助手', click: () => { void showPanel(); } },
+      { label: '截取区域', enabled: process.platform === 'darwin', click: requestScreenRegion }
+    ] }
   ]));
   createWindow();
   void service.connect().catch(() => {});
 }).catch(error => { dialog.showErrorBox('Aside 启动失败', error.message); app.quit(); });
-app.on('activate', () => { if (!window && service) createWindow(); });
+app.on('activate', () => { if (!regionController && !window && service) createWindow(); });
 app.on('window-all-closed', () => { if (process.platform !== 'darwin') app.quit(); });
 app.on('before-quit', event => {
   if (closing || !service) return;
   event.preventDefault(); closing = true;
-  service.close().then(() => {
+  regionController?.abort();
+  Promise.resolve(regionTask).catch(() => {}).then(() => service.close()).then(() => {
     system.close(); globalShortcut.unregisterAll(); tray?.destroy();
     try { session.defaultSession.flushStorageData(); }
     finally { app.quit(); }

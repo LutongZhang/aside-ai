@@ -84,6 +84,8 @@ export type DesktopAPI = {
   systemPermission(): Promise<SystemStatus>;
   systemRefresh(): Promise<SystemStatus>;
   systemCapture(): Promise<Conversation>;
+  systemCaptureRegion(): Promise<Conversation | null>;
+  systemImage(id: string): Promise<string>;
   systemCreate(): Promise<Conversation>;
   systemDiscuss(id: string): Promise<Conversation>;
   systemShow(id?: string): Promise<void>;

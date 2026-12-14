@@ -15,6 +15,7 @@
 .system-reference > div { display:flex; justify-content:space-between; gap:12px; font-size:12px; }
 .system-reference small { display:block; color:#888; margin-top:6px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .system-reference blockquote { margin:12px 0; max-height:160px; overflow:auto; white-space:pre-wrap; font-size:13px; line-height:1.7; border-left:2px solid #abb4a5; padding-left:12px; }
+.system-screenshot { display:block; width:100%; max-height:260px; object-fit:contain; margin:12px 0; border-radius:6px; background:#fff; }
 .system-reference > .system-reference-footer { align-items:center; margin-top:10px; }
 .system-reference-footer small { margin:0; }
 .system-reference-footer button { display:flex; gap:4px; align-items:center; border:0; background:none; color:#667f57; font-size:11px; white-space:nowrap; }
