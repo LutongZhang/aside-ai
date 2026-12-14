@@ -1,4 +1,7 @@
-export type Mode = 'read' | 'write';
+import type { DocumentRecord, DocumentSelection, DocumentView, DocumentProposal } from './documents.js';
+import type { SystemSelection, SystemStatus, SystemProposal, SystemFileContext, SystemFileEdit, ScreenshotFocus, ScreenshotSnapshot, ScreenshotCommit } from './system.js';
+import type { Shortcuts, ShortcutStatus } from './shortcuts.js';
+import type { ModelProvider, ProviderInput } from './providers.js';
 export type Anchor = { blockId: string; start: number; end: number };
 export type TextLink = { start: number; end: number; href: string };
 export type SourceRange = { start: number; end: number };
@@ -16,7 +19,9 @@ export type Message = {
   id: string; role: 'user' | 'assistant'; text: string; turnId: string;
   status: 'streaming' | 'completed' | 'interrupted' | 'failed'; createdAt: number;
   version: number; replaces?: string; images?: string[];
-  revision?: Revision; rewriteRequest?: boolean; rewrite?: RewriteProposal;
+  revision?: Revision; rewriteRequest?: boolean; rewrite?: RewriteProposal; documentProposal?: DocumentProposal; systemProposal?: SystemProposal;
+  fileEdit?: SystemFileEdit;
+  screenshot?: { capturedAt: number; focus: ScreenshotFocus[] };
 };
 export type Tool = {
   id: string; turnId: string; type: string; title: string; status: string;
@@ -26,14 +31,20 @@ export type Conversation = {
   id: string; workspaceId: string; title: string; kind: 'main' | 'comment';
   parentId?: string; quote?: string; answerId?: string; answerVersion?: number;
   anchors: Anchor[]; resolved: boolean; threadId?: string; syncedTurnIds: string[];
-  messages: Message[]; tools: Tool[]; diff: string; mode: Mode; createdAt: number;
+  messages: Message[]; tools: Tool[]; diff: string; createdAt: number;
   activeTurn?: string; error?: string; tokenUsage?: { used: number; limit: number | null };
   sourceRange?: SourceRange;
+  documentId?: string; documentSelection?: DocumentSelection; documentReference?: { revision: number; original: string };
+  systemTarget?: SystemSelection; systemAssistant?: boolean;
+  systemFile?: SystemFileContext; fileRefreshPending?: string;
 };
 export type Workspace = { id: string; path: string; name: string; kind?: 'chat' };
 export type State = {
   version: 2; workspaces: Workspace[]; conversations: Conversation[];
-  preferences: { model: string; effort: string; codexPath: string };
+  documents?: DocumentRecord[];
+  systemDrafts?: Record<string, string>;
+  systemView?: { selectedId?: string; positions: Record<string, number> };
+  preferences: { model: string; effort: string; codexPath: string; shortcuts?: Shortcuts; provider?: ModelProvider };
 };
 export type Question = {
   id: string; header: string; question: string; isSecret?: boolean;
@@ -46,10 +57,12 @@ export type PendingRequest = {
 export type Runtime = {
   status: 'disconnected' | 'connecting' | 'ready' | 'error';
   version: string; account: string; error?: string;
+  credentialConfigured?: boolean;
+  modelTest?: { status: 'testing' | 'passed' | 'failed'; error?: string };
   models: { id: string; name: string; efforts: string[]; defaultEffort: string; images: boolean }[];
 };
-export type Snapshot = { state: State; runtime: Runtime; pending: PendingRequest[] };
-export type SendInput = { id: string; text: string; mode: Mode; images?: string[]; regenerate?: string };
+export type Snapshot = { state: State; runtime: Runtime; pending: PendingRequest[]; terminal?: { workspaceId: string; output: string; running: boolean }; system?: SystemStatus; shortcuts?: ShortcutStatus };
+export type SendInput = { id: string; text: string; images?: string[]; regenerate?: string };
 export type CommentInput = { parentId: string; answerId: string; quote: string; anchors: Anchor[] };
 export type DeletedComment = { id: string; proposalIds: string[] };
 export type DeletedConversation = DeletedComment & { conversationIds: string[]; messageIds: string[] };
@@ -65,9 +78,40 @@ export type DesktopAPI = {
   saveUI(content: string): void;
   snapshot(): Promise<Snapshot>;
   connect(codexPath?: string): Promise<void>;
+  configureProvider(input: ProviderInput): Promise<void>;
+  testProvider(): Promise<void>;
   chooseWorkspace(): Promise<Workspace | null>;
   createConversation(workspaceId?: string): Promise<Conversation>;
   createComment(input: CommentInput): Promise<Conversation>;
+  chooseDocument(): Promise<Conversation | null>;
+  openDocument(workspaceId: string, path: string): Promise<Conversation | null>;
+  document(id: string, revision?: number): Promise<DocumentView>;
+  systemEnable(enabled: boolean): Promise<SystemStatus>;
+  systemShortcuts(input: Shortcuts): Promise<void>;
+  systemRecordShortcut(enabled: boolean): Promise<void>;
+  systemPermission(): Promise<SystemStatus>;
+  systemRefresh(): Promise<SystemStatus>;
+  systemCapture(): Promise<Conversation>;
+  systemScreenshot(): Promise<Conversation | null>;
+  screenshotSnapshot(): Promise<ScreenshotSnapshot>;
+  screenshotCommit(input: ScreenshotCommit): Promise<void>;
+  screenshotCancel(): Promise<void>;
+  systemFocus(input: { id: string; focus: ScreenshotFocus[] }): Promise<void>;
+  systemImage(id: string): Promise<string>;
+  systemCreate(): Promise<Conversation>;
+  systemDiscuss(id: string): Promise<Conversation>;
+  systemShow(id?: string): Promise<void>;
+  systemHide(): Promise<void>;
+  systemDraft(input: { id: string; text: string }): Promise<void>;
+  systemView(input: { selectedId?: string; id?: string; position?: number }): Promise<void>;
+  systemDirectory(): Promise<void>;
+  systemDirectoryHide(): Promise<void>;
+  systemReturn(id: string): Promise<void>;
+  showMain(): Promise<void>;
+  applySystemProposal(input: { conversationId: string; proposalId: string }): Promise<void>;
+  createDocumentComment(input: { parentId: string; selection: DocumentSelection; revision: number }): Promise<Conversation>;
+  applyDocumentProposal(input: { commentId: string; proposalId: string }): Promise<DocumentView>;
+  restoreDocument(input: { id: string; revision: number }): Promise<DocumentView>;
   deleteComment(id: string): Promise<DeletedComment>;
   deleteConversation(id: string): Promise<DeletedConversation>;
   send(input: SendInput): Promise<void>;
@@ -76,13 +120,13 @@ export type DesktopAPI = {
   interrupt(id: string): Promise<void>;
   resolve(id: string, resolved: boolean): Promise<void>;
   reply(input: RequestReply): Promise<void>;
-  preferences(input: Partial<State['preferences']>): Promise<void>;
+  preferences(input: Partial<Pick<State['preferences'], 'model' | 'effort' | 'codexPath'>>): Promise<void>;
   login(): Promise<void>;
   pickImages(): Promise<string[]>;
   files(workspaceId: string, directory: string): Promise<{ name: string; path: string; directory: boolean }[]>;
   readFile(workspaceId: string, path: string): Promise<string>;
   saveFile(workspaceId: string, path: string): Promise<string | null>;
-  terminal(input: { workspaceId: string; command: string; mode: Mode }): Promise<void>;
+  terminal(input: { workspaceId: string; command: string }): Promise<void>;
   stopTerminal(): Promise<void>;
   exportConversation(id: string): Promise<string | null>;
   openExternal(url: string): Promise<void>;
@@ -90,5 +134,9 @@ export type DesktopAPI = {
 };
 export type DesktopEvent =
   | { type: 'snapshot'; snapshot: Snapshot }
+  | { type: 'system-discussion'; id: string }
+  | { type: 'system-directory'; path?: string }
+  | { type: 'shortcut-recorded'; accelerator: string }
+  | { type: 'shortcut-settings' }
   | { type: 'terminal'; text: string; running: boolean }
   | { type: 'notice'; text: string };

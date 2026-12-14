@@ -21,9 +21,15 @@ export class Store {
         if (parsed.version !== 2 || !Array.isArray(parsed.workspaces) || !Array.isArray(parsed.conversations)) throw new Error('Invalid Aside state');
         this.state = parsed;
         for (const conversation of this.state.conversations) {
+          // Older clients persisted a UI mode; capability now follows the task context.
+          delete (conversation as typeof conversation & { mode?: unknown }).mode;
           if (conversation.activeTurn) conversation.error = '上次任务随 App 关闭而中断，可继续提问';
           delete conversation.activeTurn;
           for (const message of conversation.messages) if (message.status === 'streaming') message.status = 'interrupted';
+          for (const message of conversation.messages) if (message.systemProposal?.status === 'applying') {
+            message.systemProposal.status = 'uncertain';
+            message.systemProposal.error = '上次回写随 App 关闭中断，请检查原应用后重新选择，避免重复修改';
+          }
           for (const tool of conversation.tools) if (tool.status === 'running' || tool.status === 'inProgress') tool.status = 'interrupted';
         }
         return this.state;

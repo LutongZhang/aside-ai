@@ -4,5 +4,5 @@
     "strict": true, "skipLibCheck": true, "esModuleInterop": true,
     "outDir": "../dist-desktop", "rootDir": "..", "types": ["node"]
   },
-  "include": ["*.cts", "../shared/*.ts"]
+  "include": ["*.cts", "*.d.ts", "../shared/*.ts"]
 }

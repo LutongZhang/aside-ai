@@ -23,7 +23,7 @@ function waitForTurn(id) {
   });
 }
 async function ask(conversation, text) {
-  await service.send({ id: conversation.id, text, mode: 'read' });
+  await service.send({ id: conversation.id, text });
   if (conversation.activeTurn) await waitForTurn(conversation.id);
   console.log(conversation.kind.toUpperCase(), conversation.messages.filter(item => item.role === 'assistant').at(-1)?.text);
 }

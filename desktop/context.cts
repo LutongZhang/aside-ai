@@ -55,7 +55,20 @@ export function readOnlyOverrides(config: Record<string, any>) {
     'features.computer_use': false, 'features.in_app_browser': false,
     'features.skill_mcp_dependency_install': false
   };
-  for (const name of Object.keys(config.mcp_servers ?? {})) overrides[`mcp_servers.${JSON.stringify(name)}.enabled`] = false;
-  for (const name of Object.keys(config.plugins ?? {})) overrides[`plugins.${JSON.stringify(name)}.enabled`] = false;
+  for (const key of ['mcp_servers', 'plugins']) {
+    const names = Object.keys(config[key] ?? {});
+    if (names.length) overrides[key] = Object.fromEntries(names.map(name => [name, { enabled: false }]));
+  }
   return overrides;
+}
+
+export function readOnlyArguments(config: Record<string, any>) {
+  // Codex splits dotted CLI keys literally; quotes become part of the name.
+  // Inline TOML tables retain exact names, including names containing dots.
+  return Object.entries(readOnlyOverrides(config)).flatMap(([key, value]) => {
+    const literal = value && typeof value === 'object'
+      ? `{${Object.keys(value).map(name => `${JSON.stringify(name)}={enabled=false}`).join(',')}}`
+      : JSON.stringify(value);
+    return ['-c', `${key}=${literal}`];
+  });
 }

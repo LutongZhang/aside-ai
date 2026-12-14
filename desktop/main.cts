@@ -1,11 +1,21 @@
-import { app, BrowserWindow, dialog, ipcMain, Menu, session, shell } from 'electron';
-import { join, resolve } from 'node:path';
+import { app, BrowserWindow, dialog, globalShortcut, ipcMain, Menu, nativeImage, safeStorage, screen, session, shell, Tray } from 'electron';
+import { dirname, join, resolve } from 'node:path';
 import { closeSync, fsyncSync, openSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
-import { readFile, readdir, stat, writeFile } from 'node:fs/promises';
+import { readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
 import { Store } from './store.cjs';
+import { Credentials } from './providers.cjs';
 import { Service } from './service.cjs';
 import { saveWorkspaceFile, workspacePath } from './files.cjs';
 import { forgetConversation, forgetDiscussion } from '../shared/discussions.js';
+import { discussionDirectory } from '../shared/system-discussions.js';
+import { SystemAssistant } from './system.cjs';
+import { screenshotPreview } from './screenshot.cjs';
+import { ScreenshotDraft } from './screenshot-draft.cjs';
+import { ShortcutsManager } from './shortcuts.cjs';
+import { shortcutValues, shortcutLabel } from '../shared/shortcuts.js';
+import type { ScreenshotCommit, SystemSelection } from '../shared/system.js';
+import type { Conversation, DesktopEvent } from '../shared/models.js';
 
 if (process.env.ASIDE_DATA_DIR) app.setPath('userData', resolve(process.env.ASIDE_DATA_DIR));
 app.setName('Aside');
@@ -14,6 +24,279 @@ let service: Service;
 let closing = false;
 let uiState: string | null = null;
 let uiDirty = false;
+const system = new SystemAssistant(join(app.getPath('userData'), 'window-context'));
+const screenshotDirectory = join(app.getPath('userData'), 'screenshots');
+let regionTask: Promise<Conversation | null> | undefined;
+let regionController: AbortController | undefined;
+type ScreenshotSession = {
+  id: string; views: Map<BrowserWindow, ScreenshotDraft>; drafts: ScreenshotDraft[];
+  complete: (item: Conversation | null) => void; submitting?: Promise<void>; ended: boolean;
+};
+let screenshotSession: ScreenshotSession | undefined;
+let shortcuts: ShortcutsManager;
+let shortcutRecorder: Electron.WebContents | undefined;
+let panel: BrowserWindow | undefined;
+let bubble: BrowserWindow | undefined;
+let directory: BrowserWindow | undefined;
+let directoryPath: string | undefined;
+let tray: Tray | undefined;
+let trayMenu: Menu | undefined;
+let panelId: string | undefined;
+let currentSelection: SystemSelection | undefined;
+const openingSelections = new Map<string, Promise<Conversation>>();
+const trustedWindows = new Set<BrowserWindow>();
+
+function trusted(event: Electron.IpcMainEvent | Electron.IpcMainInvokeEvent) {
+  return [...trustedWindows].some(view => !view.isDestroyed() && event.sender === view.webContents && event.senderFrame === view.webContents.mainFrame);
+}
+function broadcast(event: DesktopEvent) {
+  for (const view of trustedWindows) if (!view.isDestroyed()) view.webContents.send('aside:event', event);
+}
+function loadSurface(view: BrowserWindow, surface: string) {
+  if (process.env.ASIDE_DEV_URL) void view.loadURL(`${process.env.ASIDE_DEV_URL}/?surface=${surface}`);
+  else void view.loadFile(join(__dirname, '../../dist/index.html'), { query: { surface } });
+}
+function secureWindow(view: BrowserWindow) {
+  trustedWindows.add(view);
+  view.on('closed', () => {
+    trustedWindows.delete(view);
+    if (shortcutRecorder?.isDestroyed()) shortcutRecorder = undefined;
+  });
+  view.webContents.setWindowOpenHandler(({ url }) => { external(url).catch(() => {}); return { action: 'deny' }; });
+  view.webContents.on('will-navigate', (event, url) => {
+    if (url === view.webContents.getURL()) return;
+    event.preventDefault(); external(url).catch(() => {});
+  });
+  view.webContents.on('did-finish-load', () => {
+    view.webContents.send('aside:event', { type: 'snapshot', snapshot: service.snapshot() });
+    const errors = Object.values(shortcuts.status.errors);
+    if (errors.length) view.webContents.send('aside:event', { type: 'notice', text: errors.join('；') });
+    if (view === panel && panelId) view.webContents.send('aside:event', { type: 'system-discussion', id: panelId });
+    if (view === directory) view.webContents.send('aside:event', { type: 'system-directory', path: directoryPath });
+  });
+}
+async function showPanel(id?: string) {
+  if (closing || regionController) return;
+  if (id && !service.store.state.conversations.some(item => item.id === id && (item.systemTarget || item.systemAssistant))) throw new Error('系统讨论不存在');
+  const previous = id ?? service.store.state.systemView?.selectedId ?? panelId;
+  panelId = discussionDirectory(service.store.state).find(item => item.id === previous)?.id ?? discussionDirectory(service.store.state)[0]?.id;
+  if (panelId) await service.saveSystemView({ selectedId: panelId });
+  if (closing || regionController) return;
+  if (!panel) {
+    panel = new BrowserWindow({
+      width: 440, height: 690, minWidth: 390, minHeight: 450, show: false, type: 'panel',
+      title: 'Aside · 系统助手', titleBarStyle: 'hidden', alwaysOnTop: true,
+      backgroundColor: '#fafafa',
+      webPreferences: { preload: join(__dirname, 'preload.cjs'), contextIsolation: true, nodeIntegration: false, sandbox: true }
+    });
+    panel.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+    secureWindow(panel);
+    panel.on('close', event => { if (!closing) { event.preventDefault(); panel?.hide(); } });
+    panel.on('closed', () => { panel = undefined; });
+    loadSurface(panel, 'assistant');
+  }
+  bubble?.hide();
+  directory?.hide();
+  const target = id && service.store.state.conversations.find(item => item.id === id)?.systemTarget;
+  if (target && (target.adapter === 'browser' || target.visual)) {
+    const point = target.bounds ?? target.visual?.bounds ?? screen.getCursorScreenPoint();
+    const area = screen.getDisplayNearestPoint({ x: Math.round(point.x), y: Math.round(point.y) }).workArea;
+    panel.setPosition(Math.round(area.x + Math.max(0, area.width - panel.getBounds().width - 16)), area.y + 16);
+  }
+  panel.show();
+  panel.focus();
+  if (panelId) panel.webContents.send('aside:event', { type: 'system-discussion', id: panelId });
+}
+async function showDirectory() {
+  if (closing || regionController) return;
+  directoryPath = (await system.fileContext().catch(() => undefined))?.path;
+  if (closing || regionController) return;
+  if (!directory) {
+    directory = new BrowserWindow({
+      width: 390, height: 620, show: false, frame: false, alwaysOnTop: true, skipTaskbar: true,
+      resizable: false, backgroundColor: '#fafbf8',
+      webPreferences: { preload: join(__dirname, 'preload.cjs'), contextIsolation: true, nodeIntegration: false, sandbox: true }
+    });
+    secureWindow(directory);
+    directory.on('blur', () => directory?.hide());
+    directory.on('closed', () => { directory = undefined; });
+    loadSurface(directory, 'directory');
+  }
+  const bounds = tray?.getBounds() ?? screen.getCursorScreenPoint();
+  const area = screen.getDisplayNearestPoint({ x: bounds.x, y: bounds.y }).workArea;
+  directory.setSize(390, Math.min(620, area.height - 8));
+  directory.setPosition(Math.round(Math.max(area.x, Math.min(bounds.x - 195, area.x + area.width - 390))), area.y + 4);
+  bubble?.hide();
+  directory.show(); directory.focus();
+  directory.webContents.send('aside:event', { type: 'system-directory', path: directoryPath });
+}
+async function captureDiscussion() {
+  const target = await system.capture();
+  return discussSelection(target.id);
+}
+function captureScreenshot(): Promise<Conversation | null> {
+  if (regionTask) return regionTask;
+  if (closing) return Promise.resolve(null);
+  const controller = new AbortController();
+  regionController = controller;
+  const visible = [...trustedWindows].filter(view => !view.isDestroyed() && view.isVisible());
+  const focused = BrowserWindow.getFocusedWindow();
+  for (const view of visible) view.hide();
+  let complete!: ScreenshotSession['complete'];
+  const result = new Promise<Conversation | null>(resolve => { complete = resolve; });
+  const draftSession: ScreenshotSession = { id: randomUUID(), views: new Map(), drafts: [], complete, ended: false };
+  screenshotSession = draftSession;
+  const temporary = join(app.getPath('userData'), 'screenshot-drafts', draftSession.id);
+  const end = () => { if (!draftSession.submitting) complete(null); };
+  controller.signal.addEventListener('abort', end, { once: true });
+  regionTask = (async () => {
+    try {
+      const target = await system.captureWindow(temporary);
+      const bounds = target.visual?.bounds;
+      if (!target.visual?.images[0] || !bounds) throw new Error('未取得原窗口截图');
+      const display = screen.getDisplayMatching(bounds);
+      const source = { app: target.app, bundleId: target.bundleId, document: target.document, url: target.url,
+        text: target.visual.text, truncated: target.visual.truncated, filePath: target.visual.filePath };
+      const draft = new ScreenshotDraft(draftSession.id, await readFile(target.visual.images[0]), bounds, source, target);
+      draftSession.drafts = [draft];
+      if (controller.signal.aborted || closing) return null;
+      const view = new BrowserWindow({
+        ...display.bounds, show: false, frame: false, alwaysOnTop: true, skipTaskbar: true,
+        resizable: false, movable: false, hasShadow: false, backgroundColor: '#141619',
+        webPreferences: { preload: join(__dirname, 'preload.cjs'), contextIsolation: true, nodeIntegration: false, sandbox: true }
+      });
+      draftSession.views.set(view, draft);
+      view.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+      view.setAlwaysOnTop(true, 'screen-saver');
+      secureWindow(view);
+      view.on('closed', end);
+      view.webContents.on('render-process-gone', end);
+      view.webContents.once('did-fail-load', end);
+      view.once('ready-to-show', () => {
+        if (draftSession.ended || controller.signal.aborted || closing) return;
+        view.show(); view.focus();
+      });
+      loadSurface(view, 'screenshot');
+      return await result;
+    } finally {
+      draftSession.ended = true;
+      controller.signal.removeEventListener('abort', end);
+      screenshotSession = undefined;
+      regionController = undefined;
+      for (const view of draftSession.views.keys()) if (!view.isDestroyed()) view.destroy();
+      await Promise.all(draftSession.drafts.map(draft => draft.cleanup()));
+      await rm(temporary, { recursive: true, force: true });
+      if (!closing) {
+        for (const view of visible) if (!view.isDestroyed() && view !== bubble) view.showInactive();
+        if (focused && !focused.isDestroyed() && focused !== bubble) focused.focus();
+      }
+    }
+  })().finally(() => { regionTask = undefined; });
+  return regionTask;
+}
+function screenshotEditor(event: Electron.IpcMainInvokeEvent) {
+  const active = screenshotSession;
+  const view = BrowserWindow.fromWebContents(event.sender);
+  const draft = view && active?.views.get(view);
+  if (!trusted(event) || !active || active.ended || !draft) throw new Error('截图编辑请求已失效');
+  return { active, draft };
+}
+function submitScreenshot(event: Electron.IpcMainInvokeEvent, input: ScreenshotCommit): Promise<void> {
+  const { active, draft } = screenshotEditor(event);
+  if (active.submitting) return active.submitting;
+  const work = (async () => {
+    const target = await draft.prepare(screenshotDirectory, input);
+    if (closing) { active.complete(null); return; }
+    let item: Conversation;
+    try { item = await service.submitScreenshot(target, input.question.trim()); }
+    catch (error) {
+      console.error('Unable to save screenshot discussion', error);
+      throw new Error('保存截图讨论失败，内容已保留，请重试');
+    }
+    draft.retain();
+    active.complete(item);
+    await regionTask;
+    if (closing) return;
+    await showPanel(item.id);
+    if (input.question.trim()) {
+      try {
+        await service.send({ id: item.id, text: input.question.trim() });
+        await service.saveSystemDraft({ id: item.id, text: '' }).catch(() => {});
+      } catch (error: any) {
+        const report = () => broadcast({ type: 'notice', text: `问题未发送，已保留草稿：${error.message}` });
+        if (panel?.webContents.isLoading()) panel.webContents.once('did-finish-load', report);
+        else report();
+      }
+    }
+  })().finally(() => {
+    active.submitting = undefined;
+    if (closing) active.complete(null);
+  });
+  active.submitting = work;
+  return work;
+}
+function requestScreenshot() {
+  void captureScreenshot().catch(async error => {
+    await showPanel().catch(() => {});
+    const report = () => broadcast({ type: 'notice', text: error.message });
+    if (panel?.webContents.isLoading()) panel.webContents.once('did-finish-load', report);
+    else report();
+  });
+}
+function discussSelection(id: string): Promise<Conversation> {
+  const pending = openingSelections.get(id);
+  if (pending) return pending;
+  if (!currentSelection || currentSelection.id !== id || !system.status.enabled) return Promise.reject(new Error('选区已变化，请重新选择'));
+  const work = (async () => {
+    const target = await system.pin(id);
+    const conversation = await service.createSystemDiscussion(target, true);
+    await showPanel(conversation.id);
+    return conversation;
+  })().catch(async error => {
+    await showPanel().catch(() => {});
+    const report = () => broadcast({ type: 'notice', text: error.message });
+    if (panel?.webContents.isLoading()) panel.webContents.once('did-finish-load', report);
+    else report();
+    throw error;
+  }).finally(() => { openingSelections.delete(id); });
+  openingSelections.set(id, work);
+  return work;
+}
+function selectionBubble(selection?: SystemSelection) {
+  currentSelection = selection;
+  service.publish();
+  if (regionController || !system.status.enabled || !selection?.bounds || panel?.isVisible() || directory?.isVisible()) { bubble?.hide(); return; }
+  if (!bubble) {
+    bubble = new BrowserWindow({
+      width: 106, height: 38, show: false, frame: false, transparent: true,
+      focusable: false, alwaysOnTop: true, skipTaskbar: true, resizable: false,
+      webPreferences: { preload: join(__dirname, 'preload.cjs'), contextIsolation: true, nodeIntegration: false, sandbox: true }
+    });
+    secureWindow(bubble); loadSurface(bubble, 'bubble');
+    bubble.on('closed', () => { bubble = undefined; });
+  }
+  const { bounds } = selection;
+  const area = screen.getDisplayNearestPoint({ x: Math.round(bounds.x), y: Math.round(bounds.y) }).workArea;
+  bubble.setPosition(Math.round(Math.max(area.x, Math.min(bounds.x + bounds.width, area.x + area.width - 106))),
+    Math.round(Math.max(area.y, Math.min(bounds.y + bounds.height + 5, area.y + area.height - 38))));
+  bubble.showInactive();
+}
+async function enableSystem(enabled: boolean) {
+  const status = await system.enable(enabled);
+  await shortcuts.setAssistantEnabled(status.enabled);
+  if (!enabled) { bubble?.hide(); panel?.hide(); }
+  service.publish(); return status;
+}
+async function openDocument(path: string) {
+  if (/\.(docx|xlsx|pptx)$/i.test(path)) {
+    const error = await shell.openPath(path);
+    if (error) throw new Error(error);
+    await enableSystem(true);
+    return null;
+  }
+  const workspace = await service.addWorkspace(dirname(path));
+  return service.openDocument(workspace.id, path);
+}
 
 function flushUI() {
   if (!uiDirty || uiState === null) return;
@@ -35,10 +318,22 @@ async function external(url: string) {
 }
 
 function registerIPC() {
+  ipcMain.handle('aside:screenshotSnapshot', event => screenshotEditor(event).draft.snapshot);
+  ipcMain.handle('aside:screenshotCommit', submitScreenshot);
+  ipcMain.handle('aside:screenshotCancel', event => {
+    const { active } = screenshotEditor(event);
+    if (active.submitting) throw new Error('正在发送截图，请稍候');
+    active.complete(null);
+  });
+  ipcMain.handle('aside:systemRecordShortcut', (event, enabled: unknown) => {
+    if (!trusted(event) || event.sender === bubble?.webContents || [...screenshotSession?.views.keys() ?? []].some(view => view.webContents === event.sender) || typeof enabled !== 'boolean') throw new Error('快捷键录制请求无效');
+    if (enabled) shortcutRecorder = event.sender;
+    else if (shortcutRecorder === event.sender) shortcutRecorder = undefined;
+  });
   // Acknowledge each UI snapshot in memory; synchronous disk I/O is only done at quit.
   ipcMain.on('aside:uiState', (event, input?: unknown) => {
     try {
-      if (!window || event.sender !== window.webContents || event.senderFrame !== window.webContents.mainFrame) throw new Error('IPC 来源无效');
+      if (!trusted(event) || event.sender !== window?.webContents) throw new Error('IPC 来源无效');
       if (input !== undefined) {
         if (typeof input !== 'string') throw new Error('UI 状态无效');
         const parsed = JSON.parse(input);
@@ -52,12 +347,56 @@ function registerIPC() {
   const methods: Record<string, (input: any) => any> = {
     snapshot: () => service.snapshot(),
     connect: path => service.connect(path),
+    configureProvider: input => service.configureProvider(input),
+    testProvider: () => service.testProvider(),
     chooseWorkspace: async () => {
       const result = await dialog.showOpenDialog(window!, { title: '选择 Aside 工作目录', properties: ['openDirectory', 'createDirectory'] });
       return result.canceled ? null : service.addWorkspace(result.filePaths[0]);
     },
     createConversation: id => service.createConversation(id),
     createComment: input => service.createComment(input),
+    chooseDocument: async () => {
+      const result = await dialog.showOpenDialog(window!, { title: '打开文档', properties: ['openFile'], filters: [{ name: 'Office / CSV / HTML', extensions: ['docx', 'xlsx', 'pptx', 'csv', 'html', 'htm'] }] });
+      if (result.canceled) return null;
+      return openDocument(result.filePaths[0]);
+    },
+    openDocument: async input => openDocument(await safePath(input.workspaceId, input.path)),
+    document: input => service.documents.view(input.id, input.revision),
+    systemEnable: enabled => enableSystem(enabled === true),
+    systemShortcuts: async input => {
+      if (closing) throw new Error('Aside 正在退出');
+      if (process.platform !== 'darwin') throw new Error('系统助手快捷键目前仅支持 macOS');
+      await shortcuts.update(input);
+      updateMenus(); service.publish();
+    },
+    systemRefresh: () => system.refresh(),
+    systemPermission: async () => {
+      const status = await system.permission();
+      if (!status.trusted) await shell.openExternal('x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility');
+      return status;
+    },
+    systemCapture: captureDiscussion,
+    systemScreenshot: captureScreenshot,
+    systemFocus: input => service.saveSystemFocus(input),
+    systemImage: id => {
+      if (typeof id !== 'string') throw new Error('讨论无效');
+      const target = service.store.state.conversations.find(item => item.id === id)?.systemTarget;
+      return screenshotPreview([screenshotDirectory, join(app.getPath('userData'), 'window-context')], target);
+    },
+    systemCreate: () => service.createSystemDiscussion(),
+    systemDirectory: showDirectory,
+    systemDirectoryHide: () => directory?.hide(),
+    systemView: input => service.saveSystemView(input),
+    systemReturn: id => service.returnSystemFile(id),
+    showMain: () => { if (regionController) return; directory?.hide(); if (!window) createWindow(); window?.show(); window?.focus(); },
+    systemDiscuss: discussSelection,
+    systemShow: showPanel,
+    systemHide: () => panel?.hide(),
+    systemDraft: input => service.saveSystemDraft(input),
+    applySystemProposal: input => service.applySystemProposal(input),
+    createDocumentComment: input => service.createDocumentComment(input),
+    applyDocumentProposal: input => service.applyDocumentProposal(input),
+    restoreDocument: input => service.restoreDocument(input),
     deleteComment: async id => {
       const deleted = await service.deleteComment(id);
       if (uiState) {
@@ -121,56 +460,116 @@ function registerIPC() {
     openExternal: external
   };
   for (const [name, handler] of Object.entries(methods)) ipcMain.handle(`aside:${name}`, async (event, input) => {
-    if (event.sender !== window?.webContents || event.senderFrame !== window.webContents.mainFrame) throw new Error('IPC 来源无效');
+    if (!trusted(event)) throw new Error('IPC 来源无效');
+    if ([...screenshotSession?.views.keys() ?? []].some(view => view.webContents === event.sender)) throw new Error('截图浮层不能调用此操作');
+    if (event.sender === bubble?.webContents && !['snapshot', 'systemDiscuss'].includes(name)) throw new Error('悬浮入口不能调用此操作');
     return handler(input);
   });
 }
 function createWindow() {
+  if (regionController || closing) return;
   window = new BrowserWindow({
     width: 1420, height: 940, minWidth: 1060, minHeight: 650,
     title: 'Aside', titleBarStyle: 'hiddenInset', trafficLightPosition: { x: 18, y: 19 },
     backgroundColor: '#fafafa',
     webPreferences: { preload: join(__dirname, 'preload.cjs'), contextIsolation: true, nodeIntegration: false, sandbox: true }
   });
-  window.webContents.setWindowOpenHandler(({ url }) => { external(url).catch(() => {}); return { action: 'deny' }; });
-  window.webContents.on('will-navigate', (event, url) => {
-    if (url === window?.webContents.getURL()) return;
-    event.preventDefault(); external(url).catch(() => {});
-  });
+  secureWindow(window);
   window.webContents.session.setPermissionRequestHandler((_contents, _permission, callback) => callback(false));
-  window.webContents.on('did-finish-load', () => window?.webContents.send('aside:event', { type: 'snapshot', snapshot: service.snapshot() }));
   if (process.env.ASIDE_DEV_URL) void window.loadURL(process.env.ASIDE_DEV_URL);
   else void window.loadFile(join(__dirname, '../../dist/index.html'));
   window.on('closed', () => { window = undefined; });
 }
-app.whenReady().then(async () => {
-  const store = new Store(app.getPath('userData'));
-  await store.load();
-  try { uiState = readFileSync(join(app.getPath('userData'), 'ui-state.json'), 'utf8'); }
-  catch (error: any) { if (error.code !== 'ENOENT') throw error; }
-  service = new Service(store);
-  await service.initialize();
-  service.on('event', event => { if (window && !window.isDestroyed()) window.webContents.send('aside:event', event); });
-  service.on('open-url', url => external(url).catch(() => {}));
-  registerIPC();
+async function showShortcutSettings() {
+  await showPanel();
+  if (!panel || regionController || closing) return;
+  const report = () => panel?.webContents.send('aside:event', { type: 'shortcut-settings' });
+  if (panel.webContents.isLoading()) panel.webContents.once('did-finish-load', report);
+  else report();
+}
+function updateMenus() {
+  const values = shortcuts.status.values;
+  trayMenu = Menu.buildFromTemplate([
+    { label: '我的讨论', click: () => { void showDirectory(); } },
+    { label: `讨论原应用选区  ${shortcutLabel(values.assistant, true)}`, click: () => { void enableSystem(true).then(captureDiscussion).catch(error => { broadcast({ type: 'notice', text: error.message }); showPanel(); }); } },
+    { label: '系统助手', click: () => { void showPanel(); } },
+    { label: `截图  ${shortcutLabel(values.screenshot, true)}`, click: requestScreenshot },
+    { label: '修改快捷键…', click: () => { void showShortcutSettings(); } },
+    { label: '打开 Aside', click: () => { if (!window) createWindow(); window?.show(); } },
+    { label: '暂停选区跟随', click: () => { void enableSystem(false); } },
+    { type: 'separator' }, { role: 'quit' }
+  ]);
   Menu.setApplicationMenu(Menu.buildFromTemplate([
     { label: 'Aside', submenu: [{ role: 'about' }, { type: 'separator' }, { role: 'hide' }, { role: 'hideOthers' }, { role: 'unhide' }, { type: 'separator' }, { role: 'quit' }] },
     { label: '编辑', submenu: [{ role: 'undo' }, { role: 'redo' }, { type: 'separator' }, { role: 'cut' }, { role: 'copy' }, { role: 'paste' }, { role: 'selectAll' }] },
     { label: '显示', submenu: [{ role: 'reload' }, { role: 'resetZoom' }, { role: 'zoomIn' }, { role: 'zoomOut' }, { role: 'togglefullscreen' }, ...(app.isPackaged ? [] : [{ role: 'toggleDevTools' as const }])] },
-    { label: '窗口', submenu: [{ role: 'minimize' }, { role: 'zoom' }, { role: 'front' }] }
+    { label: '窗口', submenu: [{ role: 'minimize' }, { role: 'zoom' }, { role: 'front' }] },
+    { label: '助手', submenu: [
+      { label: `讨论原应用选区  ${shortcutLabel(values.assistant, true)}`, click: () => { void enableSystem(true).then(captureDiscussion).catch(error => { broadcast({ type: 'notice', text: error.message }); showPanel(); }); } },
+      { label: '系统助手', click: () => { void showPanel(); } },
+      { label: `截图  ${shortcutLabel(values.screenshot, true)}`, enabled: process.platform === 'darwin', click: requestScreenshot },
+      { label: '修改快捷键…', click: () => { void showShortcutSettings(); } }
+    ] }
   ]));
+}
+app.whenReady().then(async () => {
+  const store = new Store(app.getPath('userData'));
+  await store.load();
+  await rm(join(app.getPath('userData'), 'screenshot-drafts'), { recursive: true, force: true });
+  try { uiState = readFileSync(join(app.getPath('userData'), 'ui-state.json'), 'utf8'); }
+  catch (error: any) { if (error.code !== 'ENOENT') throw error; }
+  shortcuts = new ShortcutsManager(globalShortcut, shortcutValues(store.state.preferences.shortcuts), process.platform === 'darwin', (action, key) => {
+    if (shortcutRecorder && !shortcutRecorder.isDestroyed() && BrowserWindow.getFocusedWindow()?.webContents === shortcutRecorder) {
+      shortcutRecorder.send('aside:event', { type: 'shortcut-recorded', accelerator: key }); return;
+    }
+    if (action === 'screenshot') requestScreenshot();
+    else void captureDiscussion().catch(error => { broadcast({ type: 'notice', text: error.message }); showPanel(); });
+  }, async values => {
+    const previous = store.state.preferences.shortcuts;
+    store.state.preferences.shortcuts = { ...values };
+    try { await store.save(); }
+    catch (error) { store.state.preferences.shortcuts = previous; throw error; }
+  });
+  const credentials = new Credentials(store.directory, {
+    encrypt: async value => {
+      if (!(await safeStorage.isAsyncEncryptionAvailable())) throw new Error('系统密钥加密暂不可用，请解锁系统钥匙串后重试');
+      return safeStorage.encryptStringAsync(value);
+    },
+    decrypt: async value => {
+      if (!(await safeStorage.isAsyncEncryptionAvailable())) throw new Error('系统密钥加密暂不可用，请解锁系统钥匙串后重试');
+      return (await safeStorage.decryptStringAsync(value)).result;
+    }
+  });
+  service = new Service(store, system, () => shortcuts.status, credentials);
+  await service.initialize();
+  service.on('event', broadcast);
+  system.on('selection', selectionBubble);
+  system.on('status', () => service.publish());
+  // Start the native activation tracker before the floating panel takes focus.
+  if (process.platform === 'darwin') await enableSystem(true);
+  service.on('open-url', url => external(url).catch(() => {}));
+  registerIPC();
+  if (process.platform === 'darwin') {
+    tray = new Tray(nativeImage.createFromNamedImage('NSTouchBarComposeTemplate'));
+    tray.setToolTip('Aside · 系统助手');
+    tray.on('click', () => { if (directory?.isVisible()) directory.hide(); else void showDirectory(); });
+    tray.on('right-click', () => { directory?.hide(); if (trayMenu) tray?.popUpContextMenu(trayMenu); });
+  }
+  updateMenus();
   createWindow();
   void service.connect().catch(() => {});
 }).catch(error => { dialog.showErrorBox('Aside 启动失败', error.message); app.quit(); });
-app.on('activate', () => { if (!window && service) createWindow(); });
+app.on('activate', () => { if (!regionController && !window && service) createWindow(); });
 app.on('window-all-closed', () => { if (process.platform !== 'darwin') app.quit(); });
 app.on('before-quit', event => {
   if (closing || !service) return;
   event.preventDefault(); closing = true;
-  service.close().finally(() => {
+  regionController?.abort();
+  Promise.resolve(regionTask).catch(() => {}).then(() => shortcuts.flush()).then(() => service.close()).then(() => {
+    system.close(); globalShortcut.unregisterAll(); tray?.destroy();
     try { session.defaultSession.flushStorageData(); }
     finally { app.quit(); }
-  });
+  }).catch(error => { closing = false; dialog.showErrorBox('Aside 保存未完成', error.message); });
 });
 app.on('will-quit', event => {
   // Commit the acknowledged UI snapshot after pagehide, independently of DOMStorage.

@@ -1,0 +1,250 @@
+import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import type { Conversation, Message, Snapshot } from '../shared/models';
+import { blocks } from './blocks';
+import { Icon } from './Icon';
+import { RequestCard } from './RequestCard';
+import { discussionDirectory, discussionTitle } from '../shared/system-discussions';
+import { ShortcutSettings } from './ShortcutSettings';
+import { shortcutLabel, shortcutValues } from '../shared/shortcuts';
+import { ScreenshotPreview } from './ScreenshotPreview';
+import './system.css';
+
+const api = window.aside;
+export function SystemProposalCard({ conversation, message, onError }: { conversation: Conversation; message: Message; onError: (text: string) => void }) {
+  const proposal = message.systemProposal;
+  const [busy, setBusy] = useState(false);
+  if (!proposal || proposal.target.adapter !== 'accessibility' || conversation.systemTarget?.adapter === 'screenshot') return null;
+  return <section className="system-proposal">
+    <div className="system-proposal-title"><strong>修改建议</strong><span>{({ ready: '待应用', applying: '正在应用', applied: '已应用', conflict: '需重新选区', uncertain: '请核对原应用' })[proposal.status]}</span></div>
+    <pre>{proposal.replacement || '（删除选中文本）'}</pre>
+    {proposal.error && <p className="system-error">{proposal.error}</p>}
+    <button className="primary" disabled={!api || busy || proposal.status !== 'ready' || !proposal.target.writable} onClick={async () => {
+      if (!api) return;
+      setBusy(true);
+      try { await api.applySystemProposal({ conversationId: conversation.id, proposalId: proposal.id }); }
+      catch (error: any) { onError(error.message); }
+      finally { setBusy(false); }
+    }}>{busy ? '正在应用…' : proposal.status === 'applied' ? '已写入原应用' : '应用到原应用'}</button>
+    {proposal.status === 'applied' && <small>由 {proposal.target.app} 编辑；请在原应用中保存，撤销也在原应用中完成。</small>}
+  </section>;
+}
+export function SystemAssistant() {
+  const [snapshot, setSnapshot] = useState<Snapshot>();
+  const [selected, setSelected] = useState<string>();
+  const [drafts, setDrafts] = useState<Record<string, string>>({});
+  const [notice, setNotice] = useState('');
+  const [sending, setSending] = useState(false);
+  const [capturing, setCapturing] = useState(false);
+  const [annotating, setAnnotating] = useState(false);
+  const [settings, setSettings] = useState(false);
+  const [preview, setPreview] = useState<{ id: string; src?: string; error?: string }>();
+  const reader = useRef<HTMLDivElement>(null);
+  const composer = useRef<HTMLTextAreaElement>(null);
+  const positions = useRef<Record<string, number>>({});
+  const pendingDrafts = useRef(new Map<string, number>());
+  const localDrafts = useRef<Record<string, string>>({});
+  const initialized = useRef(false);
+  const scrollTimer = useRef<ReturnType<typeof setTimeout>>();
+  const atBottom = useRef(true);
+  const discussions = snapshot ? discussionDirectory(snapshot.state) : [];
+  const conversation = discussions.find(item => item.id === selected) ?? discussions[0];
+  const pending = snapshot?.pending.filter(item => item.conversationId === conversation?.id) ?? [];
+  const draftId = conversation?.id ?? '';
+  const status = snapshot?.system;
+  const shortcuts = snapshot?.shortcuts?.values ?? shortcutValues(snapshot?.state.preferences.shortcuts);
+  const ready = snapshot?.runtime.status === 'ready';
+  const visual = conversation?.systemTarget?.visual;
+  const region = conversation?.systemTarget?.adapter === 'screenshot';
+  const questions = visual
+    ? ['解释这个界面', '这个报错是什么意思？', '接下来怎么做？', '总结当前内容']
+    : ['这是谁？', '解释这段内容', '总结重点', '补充背景'];
+  const act = async (work: () => Promise<unknown>) => { try { await work(); } catch (error: any) { setNotice(error.message); } };
+  const saveDraft = async (id: string, text: string) => {
+    localDrafts.current[id] = text;
+    setDrafts(current => ({ ...current, [id]: text }));
+    pendingDrafts.current.set(id, (pendingDrafts.current.get(id) ?? 0) + 1);
+    try { await api!.systemDraft({ id, text }); }
+    finally {
+      const count = pendingDrafts.current.get(id)! - 1;
+      if (count) pendingDrafts.current.set(id, count); else pendingDrafts.current.delete(id);
+    }
+  };
+  const savePosition = (id: string) => api!.systemView({ id, position: positions.current[id] ?? 0 });
+  const send = async () => {
+    const raw = drafts[draftId] ?? '', text = raw.trim();
+    if (!api || !ready || sending || annotating || conversation?.activeTurn || !text) return;
+    setSending(true); setNotice('');
+    try {
+      let target = conversation;
+      if (!target) {
+        target = await api.systemCreate();
+        const id = target.id;
+        setSelected(id);
+        await api.systemShow(id);
+        await saveDraft(id, raw);
+        await saveDraft('', '');
+      }
+      const id = target.id;
+      await api.send({ id, text });
+      if (localDrafts.current[id]?.trim() === text) await saveDraft(id, '');
+    } catch (error: any) { setNotice(error.message); }
+    finally { setSending(false); }
+  };
+  useEffect(() => {
+    if (!api) return;
+    const receive = (value: Snapshot) => {
+      setSnapshot(value);
+      if (!initialized.current) {
+        initialized.current = true;
+        positions.current = { ...value.state.systemView?.positions };
+        setSelected(current => current ?? value.state.systemView?.selectedId);
+      }
+      const next = { ...value.state.systemDrafts };
+      for (const id of pendingDrafts.current.keys()) next[id] = localDrafts.current[id];
+      localDrafts.current = next; setDrafts(next);
+    };
+    const off = api.subscribe(event => {
+      if (event.type === 'snapshot') receive(event.snapshot);
+      if (event.type === 'system-discussion') setSelected(event.id);
+      if (event.type === 'notice') setNotice(event.text);
+      if (event.type === 'shortcut-settings') setSettings(true);
+    });
+    void api.snapshot().then(receive);
+    return off;
+  }, []);
+  useLayoutEffect(() => {
+    const id = conversation?.id, view = reader.current;
+    if (!id || !view) return;
+    view.scrollTop = positions.current[id] ?? view.scrollHeight;
+    atBottom.current = view.scrollHeight - view.scrollTop - view.clientHeight < 40;
+    return () => {
+      clearTimeout(scrollTimer.current);
+      if (api && positions.current[id] !== undefined) void act(() => savePosition(id));
+    };
+  }, [conversation?.id]);
+  useEffect(() => {
+    const view = reader.current;
+    if (view && atBottom.current) view.scrollTop = view.scrollHeight;
+  }, [conversation?.messages.at(-1)?.text, conversation?.activeTurn]);
+  useEffect(() => {
+    const id = conversation?.id;
+    if (!api || !visual || !id) return;
+    let active = true;
+    void api.systemImage(id).then(src => { if (active) setPreview({ id, src }); },
+      error => { if (active) setPreview({ id, error: error.message }); });
+    return () => { active = false; };
+  }, [conversation?.id, visual?.images[0]]);
+  return <div className="system-shell">
+    <header className="system-header"><span>Aside<span className="brand-period">.</span> <em>原文旁的助手</em></span><div className="system-header-actions"><button title="快捷键设置" onClick={() => setSettings(true)}><Icon name="sliders" size={16} /></button><button title="收起助手" onClick={() => api && void act(async () => {
+      if (conversation) await savePosition(conversation.id);
+      await api.systemHide();
+    })}><Icon name="close" size={16} /></button></div></header>
+    <div className="system-toolbar">
+      <span className="system-topic" title={conversation && discussionTitle(conversation)}>{conversation ? discussionTitle(conversation) : '系统助手'}</span>
+      <button className="system-history" onClick={() => api && void act(async () => {
+        if (conversation) await savePosition(conversation.id);
+        await api.systemDirectory();
+      })}><Icon name="menu" size={14} />我的讨论</button>
+      <button title={`截图（${shortcutLabel(shortcuts.screenshot)}）：默认截取原窗口，可标红框或重选区域`} aria-label="截图" disabled={!api || capturing || sending || annotating} onClick={async () => {
+        if (!api || capturing) return;
+        setCapturing(true); setNotice('');
+        try { const created = await api.systemScreenshot(); if (created) { setSelected(created.id); composer.current?.focus(); } }
+        catch (error: any) { setNotice(error.message); }
+        finally { setCapturing(false); }
+      }}><Icon name="capture" size={16} />截图</button>
+      <button title="新建讨论" disabled={!api || sending} onClick={async () => {
+        if (!api || sending) return;
+        setSending(true);
+        try { const created = await api.systemCreate(); await api.systemShow(created.id); setSelected(created.id); setNotice(''); }
+        catch (error: any) { setNotice(error.message); }
+        finally { setSending(false); }
+      }}><Icon name="plus" size={16} /></button>
+    </div>
+    <div className="system-reader" ref={reader} onScroll={event => {
+      const view = event.currentTarget, id = conversation?.id;
+      atBottom.current = view.scrollHeight - view.scrollTop - view.clientHeight < 40;
+      if (!id || !api) return;
+      positions.current[id] = view.scrollTop;
+      clearTimeout(scrollTimer.current);
+      scrollTimer.current = setTimeout(() => { void act(() => savePosition(id)); }, 250);
+    }}>
+      {!status?.enabled && !region && <section className="system-onboarding"><h2>在你工作的地方，讨论。</h2><p>直接在下方提问，或点击「截图」保留原窗口完整画面，按需标红框或重选区域后提问。启用系统助手后，Codex 会读取当前 Office 文件和选区，按你的要求直接编辑文档。</p><button className="primary" disabled={!api} onClick={() => api && void act(() => api.systemEnable(true))}>启用系统助手</button></section>}
+      {status?.enabled && !status.trusted && !conversation?.systemFile && !visual && <section className="system-onboarding"><h2>在原应用中使用助手</h2><p>Office 通过自动化权限读取完整文件和当前选区。其他文字应用需要辅助功能权限；读不到选文时，可通过屏幕录制权限提供原窗口截图。</p><button className="primary" onClick={() => api && void act(() => api.systemPermission())}>打开权限设置</button><button onClick={() => api && void act(() => api.systemRefresh())}>已授权，重新检查</button></section>}
+      {status?.enabled && status.trusted && !conversation && <section className="system-onboarding"><h2>直接提问，或在原文旁讨论。</h2><p>在原应用中按 <kbd>{shortcutLabel(shortcuts.assistant)}</kbd> 打开助手。网页选文提供正文；其他软件提供原窗口截图和可读文字，没有选文也可以提问。输入问题，或点选下方的问题再编辑，发送后开始回答。</p><p>Word、Excel、PPT 支持完整文件上下文和直接编辑；Excel 可选择空单元格、多区域或整行整列。</p></section>}
+      {conversation?.systemFile ? <section className="system-reference"><div><strong>{conversation.systemFile.app}</strong><span>{conversation.systemFile.selection.label}</span></div><small title={conversation.systemFile.path}>{conversation.systemFile.path}</small>{conversation.systemFile.selection.text && <blockquote>{conversation.systemFile.selection.text}</blockquote>}<div className="system-reference-footer"><small>完整文件上下文 · 直接编辑</small><button onClick={() => api && void act(() => api.systemReturn(conversation.id))}>回到原文 <Icon name="locate" size={13} /></button></div></section> : conversation?.systemTarget && <section className="system-reference">
+        <div><strong>{conversation.systemTarget.app}</strong><span>{conversation.systemTarget.label}</span></div>
+        <small title={conversation.systemTarget.document}>{conversation.systemTarget.document}</small>
+        {conversation.systemTarget.url && <small title={conversation.systemTarget.url}>{conversation.systemTarget.url}</small>}
+        {conversation.systemTarget.text && <blockquote>{conversation.systemTarget.text}</blockquote>}
+        {visual && (preview?.id === conversation.id
+          ? preview.src ? <ScreenshotPreview key={conversation.id} src={preview.src} size={visual.size} focus={visual.focus}
+            disabled={!api || sending || !!conversation.activeTurn} onBusy={setAnnotating} onError={setNotice}
+            onChange={focus => api!.systemFocus({ id: conversation.id, focus })} /> : <p className="system-error">{preview.error}</p>
+          : <small>正在读取截图…</small>)}
+        <small>{region ? `固定${visual?.scope === 'window' ? '原窗口' : '区域'}截图 · 发送后分析 · 可继续追问` : visual ? `已捕获原窗口${visual.images.length > 1 ? '和选区近景' : ''} · 标注后保留此快照` : conversation.systemTarget.adapter === 'browser' ? conversation.systemTarget.page ? '已读取网页正文 · 提问后按需查询' : '已保留选文 · 提问后按需查询' : '固定的原文引用 · 每条讨论独立保留历史'}</small>
+        {visual && <small>截图时间：{new Date(visual.capturedAt).toLocaleString()}{visual.filePath ? ' · 已识别原文件' : ''}</small>}
+      </section>}
+      {conversation?.messages.map(message => <article className={`system-message ${message.role}`} key={message.id}>
+        <div className="system-message-label">{message.role === 'user' ? '你' : 'Aside'}{message.status === 'failed' || message.status === 'interrupted' ? ' · 未完成' : ''}</div>
+        {message.role === 'user' && message.screenshot && <small className="system-message-focus">{message.screenshot.focus.length ? `本轮关注 ${message.screenshot.focus.length} 个红框` : '本轮讨论完整截图'}</small>}
+        {message.role === 'user' ? <p>{message.text}</p> : blocks(message.text, message.id).map(block => <p className={block.kind} key={block.id}>{block.text}</p>)}
+        <SystemProposalCard conversation={conversation} message={message} onError={setNotice} />
+        {message.fileEdit && <small className={message.fileEdit.error ? 'system-error' : 'system-file-result'}>{message.fileEdit.error ?? (message.fileEdit.changed
+          ? ({ inPlace: '已修改文件 · 原窗口已同步', reopened: '已修改文件 · Office 已重新打开', closed: '已修改文件 · 原窗口已关闭' })[message.fileEdit.method!] ?? '已修改文件 · Office 已同步'
+          : '已读取文件 · 本轮未修改')}</small>}
+      </article>)}
+      {pending.map(request => <RequestCard key={request.id} request={request}
+        onReply={input => api && void act(() => api.reply(input))} onOpen={url => api && void act(() => api.openExternal(url))} />)}
+      {conversation?.activeTurn && <p className="system-working"><span className="status-dot" /> {pending.length ? '等待你处理上方请求…' : conversation.systemFile ? 'Codex 正在处理文档…' : 'Codex 正在思考…'}</p>}
+      {conversation?.error && <p className="system-error">{conversation.error}</p>}
+      {status?.error && <p className="system-error">{status.error}</p>}
+      {!ready && <div className="system-onboarding"><p>{snapshot?.runtime.error ?? '正在连接本机 Codex…'}</p><button disabled={!api || snapshot?.runtime.status === 'connecting'} onClick={() => api && void act(() => api.connect())}>连接 Codex</button></div>}
+    </div>
+    {notice && <div className="system-notice" role="status">{notice}<button title="关闭提示" onClick={() => setNotice('')}><Icon name="close" size={14} /></button></div>}
+    <form className="system-composer" onSubmit={event => {
+      event.preventDefault(); void send();
+    }}>
+      {(conversation?.systemTarget?.adapter === 'browser' || visual) && <div className="system-questions" aria-label="问题选项">
+        {questions.map(question => <button type="button" key={question} disabled={!api || sending || !!conversation?.activeTurn} onClick={() => {
+          if (api) void act(() => saveDraft(draftId, question));
+          composer.current?.focus();
+        }}>{question}</button>)}
+      </div>}
+      <textarea ref={composer} aria-label="向 Aside 提问" placeholder={conversation?.systemTarget?.adapter === 'browser' || visual ? '想问什么？也可以点选问题后编辑…' : '直接提问，或说说你想怎样修改…'} value={drafts[draftId] ?? ''} disabled={!api || sending}
+      onKeyDown={event => {
+        if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
+          event.preventDefault(); event.currentTarget.form?.requestSubmit();
+        }
+      }} onChange={event => {
+        const text = event.target.value, id = draftId;
+        if (api) void act(() => saveDraft(id, text));
+      }} />
+      <div><small>{conversation?.systemFile ? '直接修改当前文档 · Enter 发送' : conversation?.systemTarget?.writable ? '建议由你确认后应用' : 'Enter 发送 · Shift+Enter 换行'}</small>{conversation?.activeTurn ? <button type="button" onClick={() => api && void act(() => api.interrupt(conversation.id))}>停止</button> : <button className="primary" disabled={!ready || sending || annotating || !drafts[draftId]?.trim()}>发送</button>}</div>
+    </form>
+    {settings && <div className="modal-backdrop" onMouseDown={event => { if (event.target === event.currentTarget) setSettings(false); }}>
+      <section className="settings-modal shortcut-modal" role="dialog" aria-modal="true" aria-label="快捷键设置" onKeyDown={event => { if (event.key === 'Escape') setSettings(false); }}>
+        <div className="modal-title"><h2>快捷键设置</h2><button title="关闭快捷键设置" onClick={() => setSettings(false)}><Icon name="close" size={17} /></button></div>
+        <ShortcutSettings snapshot={snapshot} />
+      </section>
+    </div>}
+  </div>;
+}
+export function SystemBubble() {
+  const [snapshot, setSnapshot] = useState<Snapshot>();
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  useEffect(() => {
+    if (!api) return;
+    void api.snapshot().then(setSnapshot);
+    return api.subscribe(event => { if (event.type === 'snapshot') setSnapshot(event.snapshot); });
+  }, []);
+  useEffect(() => { setError(''); }, [snapshot?.system?.selection?.id]);
+  return <button className="system-bubble" title={error || undefined} disabled={busy || !snapshot?.system?.selection} onClick={async () => {
+    const id = snapshot?.system?.selection?.id;
+    if (!id || !api || busy) return;
+    setBusy(true); setError('');
+    try { await api.systemDiscuss(id); }
+    catch (error: any) { setError(error.message); }
+    finally { setBusy(false); }
+  }}><Icon name="chat" size={14} /> {busy ? '打开中…' : '问 Aside'}</button>;
+}

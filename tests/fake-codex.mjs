@@ -1,8 +1,17 @@
 #!/usr/bin/env node
 import { createInterface } from 'node:readline';
-import { appendFileSync, mkdirSync, unlinkSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import { strFromU8, strToU8, unzipSync, zipSync } from 'fflate';
 if (process.argv.includes('--version')) { console.log('codex-cli 0.142.0'); process.exit(0); }
+const override = key => {
+  const value = process.argv.find(arg => arg.startsWith(`${key}=`));
+  return value ? JSON.parse(value.slice(key.length + 1)) : undefined;
+};
+const modelCatalog = override('model_catalog_json');
+const provider = override('model_provider');
+if (modelCatalog && process.env.FAKE_RPC_LOG) appendFileSync(process.env.FAKE_RPC_LOG,
+  JSON.stringify({ launch: { args: process.argv.slice(2), credentialPresent: Boolean(process.env.ASIDE_MODEL_API_KEY) } }) + '\n');
 const send = message => process.stdout.write(JSON.stringify(message) + '\n');
 const lockDirectory = process.env.FAKE_RPC_LOG && join(dirname(process.env.FAKE_RPC_LOG), 'thread-locks');
 const threads = new Set();
@@ -62,9 +71,15 @@ createInterface({ input: process.stdin }).on('line', line => {
     else if (process.env.FAKE_INITIALIZE_DELAY) setTimeout(() => reply({ userAgent: 'fake-codex' }), Number(process.env.FAKE_INITIALIZE_DELAY));
     else reply({ userAgent: 'fake-codex' });
   }
-  else if (method === 'model/list') reply({ data: [{ model: 'test-model', displayName: 'Test', hidden: false, isDefault: true, supportedReasoningEfforts: [{ reasoningEffort: 'medium' }], defaultReasoningEffort: 'medium', inputModalities: ['text', 'image'] }] });
+  else if (method === 'model/list') reply({ data: modelCatalog
+    ? JSON.parse(readFileSync(modelCatalog, 'utf8')).models.map((model, index) => ({
+      model: model.slug, displayName: model.display_name, hidden: false, isDefault: index === 0,
+      supportedReasoningEfforts: model.supported_reasoning_levels.map(item => ({ reasoningEffort: item.effort })),
+      defaultReasoningEffort: model.default_reasoning_level, inputModalities: model.input_modalities
+    }))
+    : [{ model: 'test-model', displayName: 'Test', hidden: false, isDefault: true, supportedReasoningEfforts: [{ reasoningEffort: 'medium' }], defaultReasoningEffort: 'medium', inputModalities: ['text', 'image'] }] });
   else if (method === 'account/read') reply({ account: { type: 'chatgpt', planType: 'plus' }, requiresOpenaiAuth: true });
-  else if (method === 'config/read') reply({ config: { model: 'test-model', mcp_servers: { external: { enabled: true } } } });
+  else if (method === 'config/read') reply({ config: { model: override('model') ?? 'test-model', model_provider: provider ?? 'openai', mcp_servers: { external: { enabled: true } } } });
   else if (method === 'thread/start') {
     const threadId = `thread-${process.pid}-${++count}`;
     if (claimThread(threadId, id)) reply({ thread: { id: threadId, turns: [] } });
@@ -86,6 +101,36 @@ createInterface({ input: process.stdin }).on('line', line => {
     const turnId = `turn-${process.pid}-${++count}`, threadId = params.threadId, itemId = `answer-${turnId}`;
     turns.set(turnId, threadId);
     const task = params.input[0].text;
+    if (task.startsWith('This is a connection test.')) {
+      reply({ turn: { id: turnId, status: 'inProgress', items: [] } });
+      setTimeout(() => {
+        send({ method: 'item/agentMessage/delta', params: { threadId, turnId, itemId, delta: 'ASIDE_MODEL_OK' } });
+        send({ method: 'turn/completed', params: { threadId, turn: { id: turnId,
+          status: process.env.FAKE_MODEL_TEST_FAIL ? 'failed' : 'completed',
+          error: process.env.FAKE_MODEL_TEST_FAIL ? { message: 'injected provider authentication failure' } : undefined } } });
+      }, 30);
+      return;
+    }
+    const direct = task.startsWith('{') ? JSON.parse(task) : undefined;
+    if (direct?.kind === 'Aside direct Office editing') {
+      reply({ turn: { id: turnId, status: 'inProgress', items: [] } });
+      send({ method: 'turn/started', params: { threadId, turn: { id: turnId } } });
+      if (direct.task === 'WAIT') return;
+      const bytes = readFileSync(direct.document.path);
+      const previous = bytes[0] === 0x50 && bytes[1] === 0x4b ? 'Office 完整文件' : bytes.toString('utf8');
+      if (direct.task.startsWith('EDIT:')) writeFileSync(direct.document.path, previous + direct.task.slice(5));
+      if (direct.task === 'EDIT_XLSX' || direct.task === 'EDIT_XLSX_LAYOUT') {
+        const files = unzipSync(bytes), name = 'xl/worksheets/sheet1.xml', source = strFromU8(files[name]);
+        files[name] = strToU8(direct.task === 'EDIT_XLSX'
+          ? source.replace('<c r="A2" t="str"><v>旧值</v></c>', '<c r="A2" t="str"><v>新值</v></c>')
+          : source.replace('<row r="2"', '<row ht="30" customHeight="1" r="2"'));
+        writeFileSync(direct.document.path, zipSync(files));
+      }
+      const text = `完整文件：${previous}；当前选区：${direct.document.selection.ranges?.join(',') ?? direct.document.selection.label}`;
+      send({ method: 'item/completed', params: { threadId, turnId, item: { type: 'agentMessage', id: itemId, text } } });
+      send({ method: 'turn/completed', params: { threadId, turn: { id: turnId, status: direct.task === 'FAIL' ? 'failed' : 'completed', error: direct.task === 'FAIL' ? { message: 'injected file turn failure' } : undefined } } });
+      return;
+    }
     const earlyStatus = /^EARLY_(completed|failed|interrupted)$/.exec(task)?.[1];
     if (earlyStatus || task === 'LATE_REJECT') {
       const status = earlyStatus || 'completed';
@@ -116,7 +161,11 @@ createInterface({ input: process.stdin }).on('line', line => {
       send({ method: 'item/commandExecution/outputDelta', params: { threadId, turnId, itemId: 'command-' + turnId, delta: 'partial output\n' } });
     }
     if (task.includes('WAIT')) return;
-    if (params.outputSchema) {
+    if (task.includes('APPROVAL')) {
+      send({ id: `approval-${turnId}`, method: 'item/commandExecution/requestApproval', params: { threadId, turnId, itemId: 'cmd', command: 'touch test.txt', reason: 'test approval' } });
+      return;
+    }
+    if (params.outputSchema || direct?.responseSchema) {
       const context = JSON.parse(task);
       if (context.task === 'PARTIAL_RESPONSE') {
         send({ method: 'item/agentMessage/delta', params: { threadId, turnId, itemId, delta: '{"reply":"已经想好调整方向","replacement":"未完成' } });
@@ -126,7 +175,8 @@ createInterface({ input: process.stdin }).on('line', line => {
       const replyText = suggests ? '建议调整这段，让表达更清楚。' : '这句话的意思是："先理解，再行动"。\n目前无需改写。';
       const candidate = context.task === '这段太生硬了，能自然一点吗？' ? '各位朋友，很高兴今天能和大家聊聊：怎样把一个小小的想法，变成真正有用的改变。'
         : context.task === '再改得简短一点' ? '朋友们，今天我们聊聊：怎样让一个小想法，带来真正的改变。' : context.task;
-      const replacement = suggests && context.rewriteTarget ? candidate : null;
+      const replacement = context.kind === 'Aside document discussion' && context.task.startsWith('DOC:')
+        ? context.task.slice(4) : suggests && context.rewriteTarget ? candidate : null;
       const text = context.task === 'INVALID_REWRITE' ? 'This is not a structured rewrite.'
         : context.task === 'INVALID_REPLACEMENT' ? JSON.stringify({ reply: '无效的建议', replacement: 42 })
           : JSON.stringify({ reply: replyText, replacement });
@@ -140,10 +190,6 @@ createInterface({ input: process.stdin }).on('line', line => {
           send({ method: 'turn/completed', params: { threadId, turn: { id: turnId, status: 'completed' } } });
         }, 25);
       }, 60);
-      return;
-    }
-    if (task.includes('APPROVAL')) {
-      send({ id: `approval-${turnId}`, method: 'item/commandExecution/requestApproval', params: { threadId, turnId, itemId: 'cmd', command: 'touch test.txt', reason: 'test approval' } });
       return;
     }
     send({ method: 'item/started', params: { threadId, turnId, item: { id: 'command-' + turnId, type: 'commandExecution', command: 'pwd', status: 'inProgress' } } });

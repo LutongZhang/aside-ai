@@ -2,6 +2,7 @@ import React from 'react';
 
 const paths = {
   folder: 'M3 7V4h6l2 3h10v13H3V7Z',
+  capture: 'M8 3H3v5m13-5h5v5M3 16v5h5m13-5v5h-5M7 7h10v10H7Z',
   file: 'M14 3H5v18h14V8l-5-5ZM14 3v5h5',
   terminal: 'm4 7 5 5-5 5m9 0h7M2 3h20v18H2V3Z',
   refresh: 'M20 7v5h-5M4 17v-5h5M5.5 6.5a8 8 0 0 1 13 0L20 12M4 12l1.5 5.5a8 8 0 0 0 13 0',

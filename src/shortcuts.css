@@ -1,0 +1,12 @@
+.shortcut-settings { border-top:1px solid var(--line, #e8e8e3); padding-top:16px; margin-top:16px; }
+.shortcut-settings h3 { font-size:13px; margin:0 0 8px; font-weight:600; }
+.shortcut-settings p { font-size:11px; line-height:1.7; color:var(--muted, #888); }
+.shortcut-settings .shortcut-row { display:flex; align-items:center; justify-content:space-between; gap:12px; margin:12px 0; font-size:12px; color:inherit; }
+.shortcut-settings .shortcut-row input { width:170px; margin:0; padding:10px 8px; text-align:center; border:1px solid var(--line, #ddd); border-radius:7px; font:12px system-ui,sans-serif; background:var(--surface, #fff); color:inherit; cursor:pointer; }
+.shortcut-settings .shortcut-row input.recording { border-color:#829772; outline:2px solid #82977230; }
+.shortcut-settings .shortcut-notice { color:var(--text, #555); white-space:pre-wrap; }
+.shortcut-actions { display:flex; gap:8px; justify-content:flex-end; margin-top:16px; }
+.shortcut-actions button { border:1px solid var(--line, #ddd); border-radius:7px; padding:8px 12px; font-size:12px; }
+.shortcut-modal { width:calc(100% - 28px); max-width:420px; }
+.shortcut-modal .shortcut-settings { border-top:0; margin:0; padding:0; }
+.system-header-actions { display:flex; align-items:center; gap:6px; -webkit-app-region:no-drag; }

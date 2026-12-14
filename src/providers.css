@@ -1,0 +1,6 @@
+.provider-settings label { margin:16px 0; }
+.provider-settings select { display:block; width:100%; margin-top:9px; border:1px solid var(--line); border-radius:7px; padding:10px; font-size:12px; background:var(--surface); color:inherit; }
+.provider-settings .provider-images { display:flex; align-items:center; gap:8px; }
+.provider-settings .provider-images input { width:auto; margin:0; }
+.provider-settings .provider-notice { color:var(--text); white-space:pre-wrap; }
+.provider-settings input:disabled { opacity:.65; }

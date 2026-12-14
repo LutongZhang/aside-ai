@@ -10,7 +10,7 @@ const require = createRequire(import.meta.url);
 const { Store } = require('../dist-desktop/desktop/store.cjs');
 const { Service } = require('../dist-desktop/desktop/service.cjs');
 const { CodexRPC } = require('../dist-desktop/desktop/rpc.cjs');
-const { commentInput, parentSnapshot, readOnlyOverrides } = require('../dist-desktop/desktop/context.cjs');
+const { commentInput, parentSnapshot, readOnlyArguments, readOnlyOverrides } = require('../dist-desktop/desktop/context.cjs');
 const { latestAnswer, commentTarget, currentAnswers } = require('../dist-desktop/shared/revisions.cjs');
 const { selectionRange, blocks: mappedBlocks } = await import('../dist-desktop/shared/markdown.js');
 const { forgetConversation, forgetDiscussion } = await import('../dist-desktop/shared/discussions.js');
@@ -33,8 +33,8 @@ async function withService(fn) {
     if (oldLog) process.env.FAKE_RPC_LOG = oldLog; else delete process.env.FAKE_RPC_LOG;
   }
 }
-async function finish(service, conversation, text = 'hello', mode = 'read', extra = {}) {
-  await service.send({ id: conversation.id, text, mode, ...extra });
+async function finish(service, conversation, text = 'hello', extra = {}) {
+  await service.send({ id: conversation.id, text, ...extra });
   while (conversation.activeTurn) await once(service, 'event');
   assert.equal(conversation.error, undefined);
 }
@@ -119,7 +119,7 @@ test('overlapping and regenerated text retains original discussions without atta
   assert.equal(commentAnchors(main, second, v3).length, 1);
   assert.equal(commentAnchors(main, second, v2).length, 1);
   assert.deepEqual(commentAnchors(main, newer, v3), []);
-  await finish(service, main, 'Regenerate', 'read', { regenerate: v3.id });
+  await finish(service, main, 'Regenerate', { regenerate: v3.id });
   const regenerated = main.messages.at(-1);
   for (const comment of [first, overlapping, second, newer]) {
     assert.deepEqual(commentAnchors(main, comment, regenerated), []);
@@ -155,7 +155,7 @@ test('deleting a discussion persists its removal, preserves adopted revisions an
   const recovered = new Store(path); await recovered.load();
   assert.ok(!recovered.state.conversations.some(item => item.id === first.id));
   assert.deepEqual(recovered.state.conversations.find(item => item.id === main.id).messages, JSON.parse(JSON.stringify(versions)));
-  await assert.rejects(service.send({ id: first.id, text: 'late send', mode: 'read' }), /找不到会话/);
+  await assert.rejects(service.send({ id: first.id, text: 'late send' }), /找不到会话/);
   await assert.rejects(service.deleteComment(main.id), /只能删除独立讨论/);
 }));
 
@@ -197,16 +197,16 @@ test('conversation cleanup cascades revisions and discussions, persists and pres
   assert.equal(forgetConversation(unaffected, deleted).comment, 'other-comment');
   const recovered = new Store(path); await recovered.load();
   assert.deepEqual(recovered.state.conversations, JSON.parse(JSON.stringify([kept])));
-  await assert.rejects(service.send({ id: main.id, text: 'late', mode: 'read' }), /找不到会话/);
+  await assert.rejects(service.send({ id: main.id, text: 'late' }), /找不到会话/);
 }));
 
 test('conversation deletion stops its approved writer and child reader while an unrelated reader continues', async () => withService(async ({ service, store, path, workspace }) => {
   const main = await service.createConversation(workspace.id); await finish(service, main);
   const child = await paragraphComment(service, main, main.messages.at(-1), 0);
-  const other = await service.createConversation(workspace.id);
-  await service.send({ id: child.id, text: 'WAIT_CHILD', mode: 'read' });
-  await service.send({ id: other.id, text: 'WAIT_OTHER', mode: 'read' });
-  await service.send({ id: main.id, text: 'APPROVAL', mode: 'write' });
+  const other = await service.createConversation((await service.addWorkspace(path)).id);
+  await service.send({ id: child.id, text: 'WAIT_CHILD' });
+  await service.send({ id: other.id, text: 'WAIT_OTHER' });
+  await service.send({ id: main.id, text: 'APPROVAL' });
   await waitFor(() => service.pending.size > 0);
   const request = [...service.pending.values()][0], otherTurn = other.activeTurn;
   const lateThread = main.threadId, lateTurn = main.activeTurn;
@@ -222,7 +222,7 @@ test('conversation deletion stops its approved writer and child reader while an 
   service.notification(service.rpc, { method: 'item/agentMessage/delta', params: { threadId: lateThread, turnId: lateTurn, itemId: 'late', delta: 'late' } });
   assert.deepEqual(store.state.conversations.map(item => item.id), [other.id]);
   const writer = await service.createConversation(workspace.id);
-  await finish(service, writer, 'write after deletion', 'write');
+  await finish(service, writer, 'write after deletion');
   await service.interrupt(other.id); await waitFor(() => !other.activeTurn);
   await finish(service, other, 'reader continues');
 }));
@@ -235,12 +235,12 @@ test('family is frozen during child preparation and concurrent annotation creati
   const held = new Promise(resolve => { release = resolve; }), prepared = new Promise(resolve => { entered = resolve; });
   store.save = () => child.threadId && child.activeTurn === 'preparing' ? (entered(), held.then(save)) : save();
   try {
-    const sending = service.send({ id: child.id, text: 'CANCELLED_FAMILY', mode: 'write' }).catch(error => error.message);
+    const sending = service.send({ id: child.id, text: 'CANCELLED_FAMILY' }).catch(error => error.message);
     await prepared;
     const creating = paragraphComment(service, main, answer, 1).catch(error => error.message);
     const deleting = service.deleteConversation(main.id);
-    await assert.rejects(service.send({ id: main.id, text: 'late main', mode: 'read' }), /正在删除/);
-    await assert.rejects(service.send({ id: child.id, text: 'late child', mode: 'read' }), /正在删除/);
+    await assert.rejects(service.send({ id: main.id, text: 'late main' }), /正在删除/);
+    await assert.rejects(service.send({ id: child.id, text: 'late child' }), /正在删除/);
     await assert.rejects(service.deleteConversation(main.id), /正在删除/);
     await assert.rejects(service.deleteComment(child.id), /正在删除/);
     await assert.rejects(service.restoreAnswer({ conversationId: main.id, answerId: answer.id }), /正在删除/);
@@ -252,7 +252,7 @@ test('family is frozen during child preparation and concurrent annotation creati
   const log = (await readFile(join(path, 'rpc.jsonl'), 'utf8')).trim().split('\n').map(JSON.parse);
   assert.ok(!log.some(item => item.method === 'turn/start' && item.params.threadId === child.threadId));
   assert.ok(log.some(item => item.method === 'thread/unsubscribe' && item.params.threadId === child.threadId));
-  const other = await service.createConversation(workspace.id); await finish(service, other, 'lock released', 'write');
+  const other = await service.createConversation(workspace.id); await finish(service, other, 'lock released');
 }));
 
 test('failed cascade save restores original order without discarding a conversation created while saving', async () => withService(async ({ service, store, path, workspace }) => {
@@ -322,8 +322,8 @@ test('deleting the final conversation stays empty and restart creates a new thre
 test('deleting a running writer stops only that discussion and releases its lock before another write', async () => withService(async ({ service, workspace }) => {
   const main = await service.createConversation(workspace.id); await finish(service, main);
   const first = await paragraphComment(service, main, main.messages.at(-1), 0), second = await paragraphComment(service, main, main.messages.at(-1), 1);
-  await service.send({ id: second.id, text: 'WAIT_READ', mode: 'read' });
-  await service.send({ id: first.id, text: 'WAIT_TOOL', mode: 'write' });
+  await service.send({ id: second.id, text: 'WAIT_READ' });
+  await service.send({ id: first.id, text: 'WAIT_TOOL' });
   const readTurn = second.activeTurn;
   await waitFor(() => first.tools.some(item => item.output));
   const thread = first.threadId, turn = first.activeTurn;
@@ -331,7 +331,7 @@ test('deleting a running writer stops only that discussion and releases its lock
   assert.ok(!service.busy.has(first.id)); assert.ok(!service.loaded.has(first.id));
   assert.equal(first.tools.at(-1).status, 'interrupted');
   assert.equal(second.activeTurn, readTurn);
-  await finish(service, main, 'A new write', 'write');
+  await finish(service, main, 'A new write');
   service.notification(service.rpc, { method: 'item/agentMessage/delta', params: { threadId: thread, turnId: turn, itemId: 'late', delta: 'late reply' } });
   assert.ok(!service.store.state.conversations.some(item => item.id === first.id));
 }));
@@ -346,12 +346,11 @@ test('deleting during preparation prevents submission and waits for the prepared
     if (comment.threadId && comment.activeTurn === 'preparing') { entered(); return held.then(save); }
     return save();
   };
-  const send = service.send({ id: comment.id, text: 'CANCELLED_PREPARATION', mode: 'write' }).catch(error => error.message);
+  const send = service.send({ id: comment.id, text: 'CANCELLED_PREPARATION' }).catch(error => error.message);
   await prepared;
   const deleting = service.deleteComment(comment.id);
-  await assert.rejects(service.send({ id: comment.id, text: 'duplicate', mode: 'read' }), /正在删除/);
+  await assert.rejects(service.send({ id: comment.id, text: 'duplicate' }), /正在删除/);
   await assert.rejects(service.deleteComment(comment.id), /正在删除/);
-  await assert.rejects(service.send({ id: main.id, text: 'conflicting writer', mode: 'write' }), /已有修改任务/);
   release();
   assert.match(await send, /发送已取消/);
   await deleting; store.save = save;
@@ -359,7 +358,7 @@ test('deleting during preparation prevents submission and waits for the prepared
   const log = (await readFile(join(path, 'rpc.jsonl'), 'utf8')).trim().split('\n').map(JSON.parse);
   assert.ok(!log.some(item => item.method === 'turn/start' && item.params.threadId === comment.threadId));
   assert.ok(log.some(item => item.method === 'thread/unsubscribe' && item.params.threadId === comment.threadId));
-  await finish(service, main, 'write after cancelled preparation', 'write');
+  await finish(service, main, 'write after cancelled preparation');
 }));
 
 test('failed discussion removal restores its record and permits retry', async () => withService(async ({ service, store, workspace }) => {
@@ -392,7 +391,7 @@ test('a failed thread release preserves a discussion and another discussion can 
 test('a turn not yet active in Codex can still be deleted after waiting for its writer to close', async () => withService(async ({ service, workspace }) => {
   const main = await service.createConversation(workspace.id); await finish(service, main);
   const comment = await paragraphComment(service, main, main.messages.at(-1), 0);
-  await service.send({ id: comment.id, text: 'WAIT_START_RACE', mode: 'write' });
+  await service.send({ id: comment.id, text: 'WAIT_START_RACE' });
   const rpc = service.loaded.get(comment.id), request = rpc.request.bind(rpc);
   rpc.request = (method, ...args) => method === 'turn/interrupt'
     ? Promise.reject(new Error('no active turn to interrupt')) : request(method, ...args);
@@ -400,7 +399,7 @@ test('a turn not yet active in Codex can still be deleted after waiting for its 
   finally { rpc.request = request; }
   assert.equal(comment.activeTurn, undefined);
   assert.ok(!service.loaded.has(comment.id) && !service.busy.has(comment.id));
-  await finish(service, main, 'write after writer closed', 'write');
+  await finish(service, main, 'write after writer closed');
 }));
 
 test('two comment rewrites run concurrently and merge into the latest answer without overwriting either paragraph', async () => withService(async ({ service, store, path, workspace }) => {
@@ -409,11 +408,11 @@ test('two comment rewrites run concurrently and merge into the latest answer wit
   const original = main.messages.at(-1), originalCopy = structuredClone(original);
   const first = await paragraphComment(service, main, original, 0), second = await paragraphComment(service, main, original, 1);
   await Promise.all([
-    service.send({ id: first.id, text: 'New first paragraph, now longer.', mode: 'read' }),
-    service.send({ id: second.id, text: 'New second paragraph.', mode: 'read' })
+    service.send({ id: first.id, text: 'New first paragraph, now longer.' }),
+    service.send({ id: second.id, text: 'New second paragraph.' })
   ]);
   assert.ok(first.activeTurn && second.activeTurn);
-  await assert.rejects(service.send({ id: first.id, text: 'duplicate', mode: 'read' }), /仍在运行/);
+  await assert.rejects(service.send({ id: first.id, text: 'duplicate' }), /仍在运行/);
   await waitFor(() => !first.activeTurn && !second.activeTurn);
   assert.notEqual(first.threadId, second.threadId);
   const a = first.messages.at(-1).rewrite, b = second.messages.at(-1).rewrite;
@@ -491,16 +490,16 @@ test('a failed revision save rolls back the proposal and allows an exact retry',
 test('invalid or interrupted structured output cannot be applied and the discussion can retry', async () => withService(async ({ service, workspace }) => {
   const main = await service.createConversation(workspace.id); await finish(service, main);
   const comment = await paragraphComment(service, main, main.messages.at(-1), 0);
-  await service.send({ id: comment.id, text: 'INVALID_REWRITE', mode: 'read' });
+  await service.send({ id: comment.id, text: 'INVALID_REWRITE' });
   await waitFor(() => !comment.activeTurn);
   assert.match(comment.error, /未返回有效/); assert.equal(comment.messages.at(-1).rewrite, undefined);
-  await service.send({ id: comment.id, text: 'PARTIAL_RESPONSE', mode: 'read' });
+  await service.send({ id: comment.id, text: 'PARTIAL_RESPONSE' });
   await waitFor(() => comment.messages.at(-1)?.text === '已经想好调整方向');
   await service.interrupt(comment.id); await waitFor(() => !comment.activeTurn);
   assert.equal(comment.messages.at(-1).rewrite, undefined);
   assert.equal(comment.messages.at(-1).text, '已经想好调整方向');
   assert.equal(comment.messages.at(-1).status, 'interrupted');
-  await service.send({ id: comment.id, text: 'INVALID_REPLACEMENT', mode: 'read' });
+  await service.send({ id: comment.id, text: 'INVALID_REPLACEMENT' });
   await waitFor(() => !comment.activeTurn);
   assert.match(comment.error, /未返回有效/);
   assert.equal(comment.messages.at(-1).rewrite, undefined);
@@ -513,13 +512,13 @@ test('regeneration reserves its answer during preparation and an interrupted reg
   const original = main.messages.at(-1), comment = await paragraphComment(service, main, original, 0);
   await finish(service, comment, 'Changed first paragraph');
   const proposal = comment.messages.at(-1).rewrite;
-  const pending = service.send({ id: main.id, text: 'WAIT_REGEN', mode: 'read', regenerate: original.id });
+  const pending = service.send({ id: main.id, text: 'WAIT_REGEN', regenerate: original.id });
   await assert.rejects(service.applyRewrite({ commentId: comment.id, proposalId: proposal.id, replacement: proposal.replacement }), /正在重新生成/);
   await pending;
   await service.interrupt(main.id); await waitFor(() => !main.activeTurn);
   const v2 = await service.applyRewrite({ commentId: comment.id, proposalId: proposal.id, replacement: proposal.replacement });
   assert.equal(v2.version, 2);
-  await assert.rejects(service.send({ id: main.id, text: 'old regenerate', mode: 'read', regenerate: original.id }), /当前已完成/);
+  await assert.rejects(service.send({ id: main.id, text: 'old regenerate', regenerate: original.id }), /当前已完成/);
 }));
 
 test('legacy discussions gain source ranges on startup without changing their immutable references or history', async () => withService(async ({ service, store, path, workspace }) => {
@@ -591,7 +590,7 @@ test('unmappable or stale references still allow explanations without offering a
   await finish(service, comment, 'Explain this');
   assert.equal(comment.messages.at(-1).rewrite, undefined);
   comment.sourceRange = { start: 0, end: 16 };
-  await finish(service, main, 'Regenerate', 'read', { regenerate: original.id });
+  await finish(service, main, 'Regenerate', { regenerate: original.id });
   await finish(service, comment, 'Changed stale paragraph');
   assert.equal(comment.messages.at(-1).rewrite, undefined);
   const log = (await readFile(join(path, 'rpc.jsonl'), 'utf8')).trim().split('\n').map(JSON.parse);
@@ -641,7 +640,7 @@ test('RPC streaming, persistent independent comment threads, parent delta sync, 
   assert.equal(context.task, 'Follow up');
   await finish(service, comment, 'Follow up');
   assert.equal(JSON.parse(commentInput(main, comment, 'Again').text).mainHistoryDelta.length, 0);
-  await finish(service, main, 'Regenerate', 'read', { regenerate: original.id });
+  await finish(service, main, 'Regenerate', { regenerate: original.id });
   assert.equal(main.messages.at(-1).replaces, original.id);
   assert.equal(main.messages.at(-1).version, 2);
   assert.equal(comment.answerVersion, 1);
@@ -654,7 +653,7 @@ test('RPC streaming, persistent independent comment threads, parent delta sync, 
   assert.equal(JSON.parse(requests[0].params.input[0].text).mainHistoryDelta.length, 1);
   assert.equal(JSON.parse(requests[1].params.input[0].text).mainHistoryDelta.length, 1);
   assert.equal(requests[0].params.sandboxPolicy.type, 'readOnly');
-  assert.ok(log.some(item => item.method === 'thread/start' && item.params.config?.['mcp_servers."external".enabled'] === false));
+  assert.ok(log.some(item => item.method === 'thread/start' && item.params.config?.mcp_servers?.external.enabled === false));
 }));
 
 test('snapshot excludes live parent turn; workspace write lock and interrupt release correctly', async () => withService(async ({ service, workspace }) => {
@@ -662,17 +661,19 @@ test('snapshot excludes live parent turn; workspace write lock and interrupt rel
   const second = await service.createConversation(workspace.id);
   await finish(service, first);
   const expected = parentSnapshot(first).turnIds;
-  await service.send({ id: first.id, text: 'WAIT', mode: 'write' });
+  await service.send({ id: first.id, text: 'WAIT' });
   assert.deepEqual(parentSnapshot(first).turnIds, expected);
-  await assert.rejects(service.send({ id: second.id, text: 'modify', mode: 'write' }), /已有修改任务/);
+  await assert.rejects(service.send({ id: second.id, text: 'modify' }), /已有修改任务/);
   await service.interrupt(first.id);
   while (first.activeTurn) await once(service, 'event');
-  await finish(service, second, 'now allowed', 'write');
+  await finish(service, second, 'now allowed');
 }));
 
-test('read-only approval is refused; execution approval is routed to the owning thread', async () => withService(async ({ service, workspace, path }) => {
+test('comment approval is refused; ordinary task approval is routed to the owning thread', async () => withService(async ({ service, workspace, path }) => {
   const main = await service.createConversation(workspace.id);
-  await service.send({ id: main.id, text: 'APPROVAL', mode: 'read' });
+  await finish(service, main);
+  const comment = await paragraphComment(service, main, main.messages.at(-1), 0);
+  await service.send({ id: comment.id, text: 'APPROVAL' });
   // Wait until the transport has responded to the server request.
   for (let index = 0; index < 10; index++) {
     const log = await readFile(join(path, 'rpc.jsonl'), 'utf8');
@@ -681,9 +682,9 @@ test('read-only approval is refused; execution approval is routed to the owning 
   }
   assert.equal(service.pending.size, 0);
   assert.match(await readFile(join(path, 'rpc.jsonl'), 'utf8'), /"decision":"decline"/);
-  await service.interrupt(main.id);
-  while (main.activeTurn) await once(service, 'event');
-  await service.send({ id: main.id, text: 'APPROVAL', mode: 'write' });
+  await service.interrupt(comment.id);
+  while (comment.activeTurn) await once(service, 'event');
+  await service.send({ id: main.id, text: 'APPROVAL' });
   while (!service.pending.size) await once(service, 'event');
   const request = [...service.pending.values()][0];
   assert.equal(request.view.conversationId, main.id);
@@ -693,17 +694,87 @@ test('read-only approval is refused; execution approval is routed to the owning 
   await service.interrupt(main.id);
   while (main.activeTurn) await once(service, 'event');
   assert.equal(service.pending.size, 0);
-  await finish(service, main, 'after approval cancellation', 'write');
+  await finish(service, main, 'after approval cancellation');
 }));
 
 test('read-only integrations are disabled by explicit configuration overrides', () => {
-  const overrides = readOnlyOverrides({ mcp_servers: { 'a.b': {}, other: {} }, plugins: { 'plugin@market': {} } });
-  assert.equal(overrides['mcp_servers."a.b".enabled'], false);
-  assert.equal(overrides['plugins."plugin@market".enabled'], false);
+  const config = { mcp_servers: { node_repl: {}, 'a.b': {}, 'quoted"name': {} }, plugins: { 'plugin@market.test': {} } };
+  const overrides = readOnlyOverrides(config);
+  assert.deepEqual(overrides.mcp_servers, { node_repl: { enabled: false }, 'a.b': { enabled: false }, 'quoted"name': { enabled: false } });
+  assert.deepEqual(overrides.plugins, { 'plugin@market.test': { enabled: false } });
   assert.equal(overrides['features.apps'], false);
+  const args = readOnlyArguments(config);
+  assert.ok(args.includes('mcp_servers={"node_repl"={enabled=false},"a.b"={enabled=false},"quoted\\"name"={enabled=false}}'));
+  assert.ok(args.includes('plugins={"plugin@market.test"={enabled=false}}'));
+  assert.ok(args.includes('features.apps=false'));
+  assert.equal(args.filter(value => value === '-c').length, args.length / 2);
+  assert.ok(!readOnlyArguments({}).some(value => value.startsWith('mcp_servers=')));
 });
 
-test('mode changes release only their thread and wait for its writer to close', { timeout: 10000 }, async () => withService(async ({ service, workspace }) => {
+test('reconnecting with a different account replaces an unavailable saved model and keeps supported preferences', async () => withService(async ({ service, store }) => {
+  store.state.preferences.model = 'old-account-model';
+  store.state.preferences.effort = 'unsupported';
+  await store.save();
+  await service.connect(fixture);
+  assert.equal(store.state.preferences.model, 'test-model');
+  assert.equal(store.state.preferences.effort, 'medium');
+  await service.connect(fixture);
+  assert.equal(store.state.preferences.model, 'test-model');
+  assert.equal(store.state.preferences.effort, 'medium');
+  store.state.preferences.effort = 'unsupported';
+  await service.connect(fixture);
+  assert.equal(store.state.preferences.effort, 'medium');
+}));
+
+test('account changes refresh model capabilities without interrupting an accepted task', async () => withService(async ({ service, store, workspace }) => {
+  const main = await service.createConversation(workspace.id);
+  await service.send({ id: main.id, text: 'WAIT' });
+  const activeTurn = main.activeTurn;
+  const request = service.rpc.request.bind(service.rpc);
+  service.rpc.request = (method, params, timeout) => method === 'model/list'
+    ? Promise.resolve({ data: [{ model: 'new-model', displayName: 'New', isDefault: true,
+      supportedReasoningEfforts: [{ reasoningEffort: 'high' }], defaultReasoningEffort: 'high', inputModalities: ['text'] }] })
+    : request(method, params, timeout);
+  service.notification(service.rpc, { method: 'account/login/completed', params: { success: true } });
+  await waitFor(() => store.state.preferences.model === 'new-model');
+  assert.equal(store.state.preferences.effort, 'high');
+  assert.equal(service.runtime.models[0].images, false);
+  assert.match(service.runtime.account, /ChatGPT/);
+  assert.equal(main.activeTurn, activeTurn);
+  await service.interrupt(main.id);
+  await waitFor(() => !main.activeTurn);
+}));
+
+test('independent MCP requests remain available between turns and resolve without a busy task', async () => withService(async ({ service, workspace }) => {
+  const main = await service.createConversation(workspace.id);
+  await finish(service, main);
+  service.serverRequest(service.rpc, { id: 'idle-form', method: 'mcpServer/elicitation/request',
+    params: { threadId: main.threadId, turnId: null, serverName: 'test', message: 'Choose', requestedSchema: { type: 'object' } } });
+  assert.equal(service.snapshot().pending.length, 1);
+  await finish(service, main);
+  assert.equal(service.snapshot().pending.length, 1);
+  service.notification(service.rpc, { method: 'serverRequest/resolved', params: { requestId: 'idle-form' } });
+  assert.equal(service.snapshot().pending.length, 0);
+}));
+
+test('overlapping capability refresh waits for the latest account result', async () => withService(async ({ service, store }) => {
+  const request = service.rpc.request.bind(service.rpc);
+  let calls = 0;
+  service.rpc.request = async (method, params, timeout) => {
+    if (method !== 'model/list') return request(method, params, timeout);
+    const current = ++calls;
+    await delay(current === 1 ? 5 : 40);
+    return { data: [{ model: `account-${current}`, displayName: 'Account', isDefault: true,
+      supportedReasoningEfforts: [{ reasoningEffort: 'medium' }], defaultReasoningEffort: 'medium', inputModalities: ['text'] }] };
+  };
+  const first = service.refreshCapabilities();
+  const latest = service.refreshCapabilities();
+  await first;
+  assert.equal(store.state.preferences.model, 'account-2');
+  await latest;
+}));
+
+test('workspace changes release only their thread and preserve independent comment history', { timeout: 10000 }, async () => withService(async ({ service, workspace, path }) => {
   const main = await service.createConversation(workspace.id);
   await finish(service, main, 'initial read');
   const threadId = main.threadId;
@@ -713,11 +784,13 @@ test('mode changes release only their thread and wait for its writer to close', 
     parentId: main.id, answerId: answer.id, quote: 'First paragraph.',
     anchors: [{ blockId: `${answer.id}:0`, start: 0, end: 16 }]
   });
-  await service.send({ id: comment.id, text: 'WAIT_INDEPENDENT_READ', mode: 'read' });
+  await service.send({ id: comment.id, text: 'WAIT_INDEPENDENT_READ' });
   const commentTurn = comment.activeTurn;
   const readProcess = service.readRPC;
-  for (const mode of ['write', 'read', 'write', 'read']) {
-    await finish(service, main, `switch to ${mode}`, mode);
+  const other = await service.addWorkspace(path);
+  for (const current of [other, workspace, other, workspace]) {
+    main.workspaceId = current.id;
+    await finish(service, main, `switch to ${current.name}`);
     assert.equal(main.threadId, threadId);
     assert.equal(comment.activeTurn, commentTurn);
     assert.equal(comment.error, undefined);
@@ -730,11 +803,12 @@ test('mode changes release only their thread and wait for its writer to close', 
   await waitFor(() => !comment.activeTurn);
 }));
 
-test('failed mode handoff can resume the old mode and retry execution with the same history', { timeout: 10000 }, async () => withService(async ({ service, workspace }) => {
+test('failed workspace handoff can resume and retry with the same history', { timeout: 10000 }, async () => withService(async ({ service, workspace, path }) => {
   const main = await service.createConversation(workspace.id);
   await finish(service, main, 'initial read');
   const threadId = main.threadId;
   const history = structuredClone(main.messages);
+  main.workspaceId = (await service.addWorkspace(path)).id;
   const request = service.rpc.request.bind(service.rpc);
   let failNext = true;
   service.rpc.request = (method, params, timeout) => {
@@ -745,22 +819,23 @@ test('failed mode handoff can resume the old mode and retry execution with the s
     return request(method, params, timeout);
   };
   try {
-    await assert.rejects(service.send({ id: main.id, text: 'failed execution', mode: 'write' }), /injected resume failure/);
+    await assert.rejects(service.send({ id: main.id, text: 'failed execution' }), /injected resume failure/);
     assert.equal(main.activeTurn, undefined);
     assert.deepEqual(main.messages, history);
     assert.equal(service.loaded.has(main.id), false);
-    await finish(service, main, 'read after failed handoff', 'read');
-    await finish(service, main, 'retry execution', 'write');
+    await finish(service, main, 'read after failed handoff');
+    await finish(service, main, 'retry execution');
     assert.equal(main.threadId, threadId);
     assert.deepEqual(main.messages.slice(0, history.length), history);
   } finally { service.rpc.request = request; }
 }));
 
-test('failed unsubscribe preserves the old owner and permits a later mode switch', { timeout: 10000 }, async () => withService(async ({ service, workspace }) => {
+test('failed unsubscribe preserves the old owner and permits a later workspace change', { timeout: 10000 }, async () => withService(async ({ service, workspace, path }) => {
   const main = await service.createConversation(workspace.id);
   await finish(service, main, 'initial read');
   const threadId = main.threadId;
-  const owner = service.readRPC;
+  const owner = service.rpc;
+  main.workspaceId = (await service.addWorkspace(path)).id;
   const request = owner.request.bind(owner);
   const listeners = owner.listenerCount('notification');
   let failNext = true;
@@ -772,12 +847,12 @@ test('failed unsubscribe preserves the old owner and permits a later mode switch
     return request(method, params, timeout);
   };
   try {
-    await assert.rejects(service.send({ id: main.id, text: 'failed switch', mode: 'write' }), /injected unsubscribe failure/);
+    await assert.rejects(service.send({ id: main.id, text: 'failed switch' }), /injected unsubscribe failure/);
     assert.equal(service.loaded.get(main.id), owner);
     assert.equal(main.activeTurn, undefined);
     assert.equal(owner.listenerCount('notification'), listeners);
-    await finish(service, main, 'continue read', 'read');
-    await finish(service, main, 'retry switch', 'write');
+    await finish(service, main, 'continue read');
+    await finish(service, main, 'retry switch');
     assert.equal(main.threadId, threadId);
     assert.equal(owner.listenerCount('notification'), listeners);
   } finally { owner.request = request; }
@@ -863,7 +938,7 @@ test('old process exit cannot reject a new connection during initialize', async 
 test('consecutive submissions are rejected and save errors cannot release an accepted write turn', { timeout: 10000 }, async () => withService(async ({ service, store, workspace }) => {
   const main = await service.createConversation(workspace.id);
   const other = await service.createConversation(workspace.id);
-  await finish(service, main, 'warm thread', 'write');
+  await finish(service, main, 'warm thread');
   const notices = [];
   service.on('event', event => { if (event.type === 'notice') notices.push(event.text); });
   const save = store.save.bind(store);
@@ -873,26 +948,26 @@ test('consecutive submissions are rejected and save errors cannot release an acc
     return save();
   };
   try {
-    const sending = service.send({ id: main.id, text: 'WAIT', mode: 'write' });
-    await assert.rejects(service.send({ id: main.id, text: 'duplicate', mode: 'write' }), /仍在运行/);
+    const sending = service.send({ id: main.id, text: 'WAIT' });
+    await assert.rejects(service.send({ id: main.id, text: 'duplicate' }), /仍在运行/);
     await sending;
     assert.ok(main.activeTurn && main.activeTurn !== 'preparing');
     assert.equal(main.error, undefined);
     assert.equal(main.messages.at(-1).status, 'completed');
     assert.ok(notices.some(text => text.includes('保存失败') && text.includes('ENOSPC')));
-    await assert.rejects(service.send({ id: other.id, text: 'other write', mode: 'write' }), /已有修改任务/);
-    await assert.rejects(service.terminal({ workspaceId: workspace.id, command: 'other write', mode: 'write' }), /已有修改任务/);
+    await assert.rejects(service.send({ id: other.id, text: 'other write' }), /已有修改任务/);
+    await assert.rejects(service.terminal({ workspaceId: workspace.id, command: 'other write' }), /已有修改任务/);
     await service.interrupt(main.id);
     while (main.activeTurn) await once(service, 'event');
-    await finish(service, other, 'write after interruption', 'write');
+    await finish(service, other, 'write after interruption');
   } finally { store.save = save; }
 }));
 
 test('interruption and recovery finish running tools without changing completed history', { timeout: 10000 }, async () => withService(async ({ service, store, path, workspace }) => {
   const main = await service.createConversation(workspace.id);
-  await finish(service, main, 'completed history', 'write');
+  await finish(service, main, 'completed history');
   const completed = { ...main.tools[0] };
-  await service.send({ id: main.id, text: 'WAIT_TOOL', mode: 'write' });
+  await service.send({ id: main.id, text: 'WAIT_TOOL' });
   while (!main.tools.some(tool => tool.status === 'running' && tool.output)) await once(service, 'event');
   const running = main.tools.at(-1);
   await store.save();
@@ -911,7 +986,7 @@ test('interruption and recovery finish running tools without changing completed 
 
 test('RPC disconnection finishes running tools and allows a write after reconnect', { timeout: 10000 }, async () => withService(async ({ service, workspace }) => {
   const main = await service.createConversation(workspace.id);
-  await service.send({ id: main.id, text: 'WAIT_TOOL', mode: 'write' });
+  await service.send({ id: main.id, text: 'WAIT_TOOL' });
   while (!main.tools.some(tool => tool.status === 'running' && tool.output)) await once(service, 'event');
   service.rpc.stop();
   assert.equal(main.activeTurn, undefined);
@@ -919,7 +994,7 @@ test('RPC disconnection finishes running tools and allows a write after reconnec
   assert.equal(main.tools.at(-1).output, 'partial output\n');
   assert.equal(service.pending.size, 0);
   await service.connect(fixture);
-  await finish(service, main, 'after reconnect', 'write');
+  await finish(service, main, 'after reconnect');
 }));
 
 test('terminal preparation can be cancelled without submitting or disturbing a newer terminal', { timeout: 10000 }, async () => withService(async ({ service, path, workspace }) => {
@@ -928,24 +1003,28 @@ test('terminal preparation can be cancelled without submitting or disturbing a n
   service.on('event', event => { if (event.type === 'terminal') events.push(event); });
   try {
     process.env.FAKE_INITIALIZE_DELAY = '80';
-    const preparing = service.terminal({ workspaceId: workspace.id, command: 'CANCELLED_BEFORE_EXEC', mode: 'read' });
+    const preparing = service.terminal({ workspaceId: workspace.id, command: 'CANCELLED_BEFORE_EXEC' });
     await service.stopTerminal();
     assert.equal(events.at(-1).running, false);
     assert.match(events.at(-1).text, /命令未执行/);
-    const current = service.terminal({ workspaceId: workspace.id, command: 'WAIT_TERMINAL', mode: 'write' });
+    const current = service.terminal({ workspaceId: workspace.id, command: 'WAIT_TERMINAL' });
     while (!events.some(event => event.text === 'terminal output\n')) await once(service, 'event');
+    assert.equal(service.snapshot().terminal.running, true);
+    assert.equal(service.snapshot().terminal.workspaceId, workspace.id);
+    assert.match(service.snapshot().terminal.output, /terminal output/);
     await preparing;
     assert.equal(events.at(-1).running, true);
-    await assert.rejects(service.terminal({ workspaceId: workspace.id, command: 'duplicate', mode: 'write' }), /仍在运行/);
+    await assert.rejects(service.terminal({ workspaceId: workspace.id, command: 'duplicate' }), /仍在运行/);
     const other = await service.createConversation(workspace.id);
-    await assert.rejects(service.send({ id: other.id, text: 'conflicting write', mode: 'write' }), /已有修改任务/);
+    await assert.rejects(service.send({ id: other.id, text: 'conflicting write' }), /已有修改任务/);
     await service.stopTerminal();
     await current;
     assert.equal(events.at(-1).running, false);
+    assert.equal(service.snapshot().terminal.running, false);
     const log = (await readFile(join(path, 'rpc.jsonl'), 'utf8')).trim().split('\n').map(JSON.parse);
     assert.equal(log.filter(item => item.method === 'command/exec').length, 1);
     assert.equal(log.find(item => item.method === 'command/exec').params.command.at(-1), 'WAIT_TERMINAL');
-    await finish(service, other, 'write after terminal stops', 'write');
+    await finish(service, other, 'write after terminal stops');
   } finally {
     if (savedDelay === undefined) delete process.env.FAKE_INITIALIZE_DELAY; else process.env.FAKE_INITIALIZE_DELAY = savedDelay;
   }
@@ -958,33 +1037,33 @@ test('cancelled write preparation releases its lock and ignores a late connectio
   service.connection = () => delayed;
   const events = [];
   service.on('event', event => { if (event.type === 'terminal') events.push(event); });
-  const preparing = service.terminal({ workspaceId: workspace.id, command: 'CANCELLED_WRITE', mode: 'write' });
+  const preparing = service.terminal({ workspaceId: workspace.id, command: 'CANCELLED_WRITE' });
   await service.stopTerminal();
   service.connection = connection;
   const main = await service.createConversation(workspace.id);
-  await service.send({ id: main.id, text: 'WAIT', mode: 'write' });
+  await service.send({ id: main.id, text: 'WAIT' });
   const eventCount = events.length;
   rejectPreparation(new Error('late initialization failure'));
   await preparing;
   assert.equal(events.length, eventCount);
   const other = await service.createConversation(workspace.id);
-  await assert.rejects(service.send({ id: other.id, text: 'conflicting write', mode: 'write' }), /已有修改任务/);
+  await assert.rejects(service.send({ id: other.id, text: 'conflicting write' }), /已有修改任务/);
   await service.interrupt(main.id);
   while (main.activeTurn) await once(service, 'event');
-  await finish(service, other, 'after stop', 'write');
+  await finish(service, other, 'after stop');
 }));
 
 for (const status of ['completed', 'failed', 'interrupted']) {
   test(`early ${status} and late start response/events cannot reclaim the next turn`, { timeout: 10000 }, async () => withService(async ({ service, store, path, workspace }) => {
     const main = await service.createConversation(workspace.id);
-    const old = service.send({ id: main.id, text: `EARLY_${status}`, mode: 'write' });
+    const old = service.send({ id: main.id, text: `EARLY_${status}` });
     await waitFor(() => main.messages.length > 1 && !main.activeTurn);
     const oldAnswer = { ...main.messages.find(item => item.role === 'assistant') };
     const oldTool = { ...main.tools[0] };
     assert.equal(oldAnswer.status, status);
     assert.equal(oldTool.status, status);
     assert.equal(main.error, status === 'failed' ? 'injected early failure' : undefined);
-    await service.send({ id: main.id, text: 'WAIT_NEXT', mode: 'write' });
+    await service.send({ id: main.id, text: 'WAIT_NEXT' });
     const nextTurn = main.activeTurn;
     assert.ok(nextTurn && nextTurn !== oldAnswer.turnId);
     await old;
@@ -999,7 +1078,7 @@ for (const status of ['completed', 'failed', 'interrupted']) {
     assert.deepEqual(main.messages.find(item => item.id === oldAnswer.id), oldAnswer);
     assert.deepEqual(main.tools[0], oldTool);
     const other = await service.createConversation(workspace.id);
-    await assert.rejects(service.send({ id: other.id, text: 'CONFLICT', mode: 'write' }), /已有修改任务/);
+    await assert.rejects(service.send({ id: other.id, text: 'CONFLICT' }), /已有修改任务/);
     const saved = await savedState(store, path);
     assert.equal(saved.conversations.find(item => item.id === main.id).activeTurn, nextTurn);
     const log = (await readFile(join(path, 'rpc.jsonl'), 'utf8')).trim().split('\n').map(JSON.parse);
@@ -1008,16 +1087,16 @@ for (const status of ['completed', 'failed', 'interrupted']) {
     }
     await service.interrupt(main.id);
     await waitFor(() => !main.activeTurn);
-    await finish(service, other, 'write after next stops', 'write');
+    await finish(service, other, 'write after next stops');
   }));
 }
 
 test('late start rejection does not fail a newer turn or release its workspace lock', { timeout: 10000 }, async () => withService(async ({ service, store, path, workspace }) => {
   const main = await service.createConversation(workspace.id);
   const other = await service.createConversation(workspace.id);
-  const old = service.send({ id: main.id, text: 'LATE_REJECT', mode: 'write' }).catch(error => error.message);
+  const old = service.send({ id: main.id, text: 'LATE_REJECT' }).catch(error => error.message);
   await waitFor(() => main.messages.length > 1 && !main.activeTurn);
-  await service.send({ id: main.id, text: 'WAIT_NEXT', mode: 'write' });
+  await service.send({ id: main.id, text: 'WAIT_NEXT' });
   const nextTurn = main.activeTurn;
   assert.equal(await old, 'injected late start rejection');
   await waitFor(async () => {
@@ -1026,7 +1105,7 @@ test('late start rejection does not fail a newer turn or release its workspace l
   });
   assert.equal(main.activeTurn, nextTurn);
   assert.equal(main.error, undefined);
-  await assert.rejects(service.send({ id: other.id, text: 'CONFLICT', mode: 'write' }), /已有修改任务/);
+  await assert.rejects(service.send({ id: other.id, text: 'CONFLICT' }), /已有修改任务/);
   assert.equal((await savedState(store, path)).conversations.find(item => item.id === main.id).activeTurn, nextTurn);
 }));
 
@@ -1046,13 +1125,13 @@ for (const saveFails of [false, true]) {
       return save();
     };
     try {
-      const old = service.send({ id: main.id, text: 'OLD_PREPARING', mode: 'write' }).catch(error => error.message);
+      const old = service.send({ id: main.id, text: 'OLD_PREPARING' }).catch(error => error.message);
       await preparation;
       service.rpc.stop();
       assert.equal(main.activeTurn, undefined);
       const disconnectError = main.error;
       await service.connect(fixture);
-      await service.send({ id: other.id, text: 'WAIT', mode: 'write' });
+      await service.send({ id: other.id, text: 'WAIT' });
       const nextTurn = other.activeTurn;
       if (saveFails) rejectSave(new Error('injected late ENOSPC'));
       else resolveSave();
@@ -1060,7 +1139,7 @@ for (const saveFails of [false, true]) {
       assert.equal(main.error, disconnectError);
       assert.equal(other.activeTurn, nextTurn);
       const third = await service.createConversation(workspace.id);
-      await assert.rejects(service.send({ id: third.id, text: 'CONFLICT', mode: 'write' }), /已有修改任务/);
+      await assert.rejects(service.send({ id: third.id, text: 'CONFLICT' }), /已有修改任务/);
       const log = (await readFile(join(path, 'rpc.jsonl'), 'utf8')).trim().split('\n').map(JSON.parse);
       assert.ok(!log.some(item => item.method === 'turn/start' && item.params.input[0].text === 'OLD_PREPARING'));
       const saved = await savedState(store, path);
@@ -1071,18 +1150,20 @@ for (const saveFails of [false, true]) {
 }
 
 test('read-process preparation disconnect releases the task and allows retry and recovery', { timeout: 10000 }, async () => withService(async ({ service, store, path, workspace }) => {
-  const main = await service.createConversation(workspace.id);
+  const parent = await service.createConversation(workspace.id);
+  await finish(service, parent);
+  const main = await paragraphComment(service, parent, parent.messages.at(-1), 0);
   const other = await service.createConversation(workspace.id);
   const previous = process.env.FAKE_INITIALIZE_EXIT;
   try {
     process.env.FAKE_INITIALIZE_EXIT = '1';
-    await assert.rejects(service.send({ id: main.id, text: 'PREPARE_READ', mode: 'read' }), /进程已退出/);
+    await assert.rejects(service.send({ id: main.id, text: 'PREPARE_READ' }), /进程已退出/);
     assert.equal(main.activeTurn, undefined);
     assert.equal(main.messages.length, 0);
     assert.equal(service.runtime.status, 'ready');
     delete process.env.FAKE_INITIALIZE_EXIT;
-    await service.send({ id: main.id, text: 'WAIT_READ_RETRY', mode: 'read' });
-    await service.send({ id: other.id, text: 'WAIT_WRITE', mode: 'write' });
+    await service.send({ id: main.id, text: 'WAIT_READ_RETRY' });
+    await service.send({ id: other.id, text: 'WAIT_WRITE' });
     const saved = await savedState(store, path);
     assert.ok(saved.conversations.find(item => item.id === main.id).activeTurn);
     const restored = new Store(path); await restored.load();

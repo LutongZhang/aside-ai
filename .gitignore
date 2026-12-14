@@ -17,6 +17,7 @@ desktop/Aside.iconset/
 
 # AI 工作过程产生的杂项文件
 /ai-artifacts/
+/.trae-html-share-packages/
 
 # 本地导出的交付文件
 /exports/
