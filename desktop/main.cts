@@ -1,9 +1,10 @@
-import { app, BrowserWindow, dialog, globalShortcut, ipcMain, Menu, nativeImage, screen, session, shell, Tray } from 'electron';
+import { app, BrowserWindow, dialog, globalShortcut, ipcMain, Menu, nativeImage, safeStorage, screen, session, shell, Tray } from 'electron';
 import { dirname, join, resolve } from 'node:path';
 import { closeSync, fsyncSync, openSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import { Store } from './store.cjs';
+import { Credentials } from './providers.cjs';
 import { Service } from './service.cjs';
 import { saveWorkspaceFile, workspacePath } from './files.cjs';
 import { forgetConversation, forgetDiscussion } from '../shared/discussions.js';
@@ -346,6 +347,8 @@ function registerIPC() {
   const methods: Record<string, (input: any) => any> = {
     snapshot: () => service.snapshot(),
     connect: path => service.connect(path),
+    configureProvider: input => service.configureProvider(input),
+    testProvider: () => service.testProvider(),
     chooseWorkspace: async () => {
       const result = await dialog.showOpenDialog(window!, { title: '选择 Aside 工作目录', properties: ['openDirectory', 'createDirectory'] });
       return result.canceled ? null : service.addWorkspace(result.filePaths[0]);
@@ -527,7 +530,17 @@ app.whenReady().then(async () => {
     try { await store.save(); }
     catch (error) { store.state.preferences.shortcuts = previous; throw error; }
   });
-  service = new Service(store, system, () => shortcuts.status);
+  const credentials = new Credentials(store.directory, {
+    encrypt: async value => {
+      if (!(await safeStorage.isAsyncEncryptionAvailable())) throw new Error('系统密钥加密暂不可用，请解锁系统钥匙串后重试');
+      return safeStorage.encryptStringAsync(value);
+    },
+    decrypt: async value => {
+      if (!(await safeStorage.isAsyncEncryptionAvailable())) throw new Error('系统密钥加密暂不可用，请解锁系统钥匙串后重试');
+      return (await safeStorage.decryptStringAsync(value)).result;
+    }
+  });
+  service = new Service(store, system, () => shortcuts.status, credentials);
   await service.initialize();
   service.on('event', broadcast);
   system.on('selection', selectionBubble);

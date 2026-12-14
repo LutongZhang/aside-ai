@@ -6,6 +6,8 @@ import { RequestCard } from './RequestCard';
 import { DocumentViewer } from './DocumentViewer';
 import { SystemProposalCard } from './SystemAssistant';
 import { ShortcutSettings } from './ShortcutSettings';
+import { ProviderSettings } from './ProviderSettings';
+import { providerLabels } from '../shared/providers';
 import { shortcutLabel, shortcutValues } from '../shared/shortcuts';
 import { DocumentProposalCard } from './DocumentProposalCard';
 import type { DocumentView, DocumentSelection } from '../shared/documents';
@@ -31,7 +33,6 @@ export function App() {
   const [notice, setNotice] = useState('');
   const [search, setSearch] = useState('');
   const [settings, setSettings] = useState(false);
-  const [pathDraft, setPathDraft] = useState('');
   const [highlightAnswer, setHighlightAnswer] = useState('');
   const [images, setImages] = useState<Record<string, string[]>>({});
   const [locateTarget, setLocateTarget] = useState<string | null>(null);
@@ -458,7 +459,7 @@ export function App() {
         <button className="add-workspace" disabled={!api} onClick={() => void addWorkspace()}><Icon name="plus" size={14} /> 添加工作目录</button>
       </div>
       <div className="sidebar-footer">
-        <button onClick={() => { setPathDraft(state.preferences.codexPath); setSettings(true); }}><span className={`connection-dot ${runtime.status}`} /><span>{runtime.status === 'ready' ? 'Codex 已连接' : runtime.status === 'connecting' ? '正在连接 Codex' : '连接 Codex'}</span><Icon name="sliders" size={15} /></button>
+        <button onClick={() => setSettings(true)}><span className={`connection-dot ${runtime.status}`} /><span>{runtime.status === 'ready' ? state.preferences.provider?.kind === 'custom' ? '模型服务已连接' : `${providerLabels[state.preferences.provider?.kind ?? 'codex'].replace('本机 ', '')} 已连接` : runtime.status === 'connecting' ? '正在连接 Codex' : '模型设置'}</span><Icon name="sliders" size={15} /></button>
         <span className="footer-caption">让每个疑问，留在原文旁。</span>
       </div>
     </aside>
@@ -471,7 +472,7 @@ export function App() {
             {models.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
           </select>
           <select aria-label="推理强度" value={state.preferences.effort} disabled={!canRun} onChange={event => api && void run(() => api.preferences({ effort: event.target.value }))}>
-            {(model?.efforts ?? ['low', 'medium', 'high']).map(effort => <option key={effort} value={effort}>{({ low: '低', medium: '中', high: '高', xhigh: '极高', minimal: '极低', none: '无' } as Record<string, string>)[effort] ?? effort}</option>)}
+            {(model?.efforts ?? ['low', 'medium', 'high']).map(effort => <option key={effort} value={effort}>{({ low: '低', medium: '中', high: '高', xhigh: '极高', max: '最高', minimal: '极低', none: '无' } as Record<string, string>)[effort] ?? effort}</option>)}
           </select>
           <button className="icon-button" title="导出主对话及讨论" disabled={!main || !api} onClick={() => api && main && void run(() => api.exportConversation(main.id))}><Icon name="export" size={16} /></button>
           <button className="icon-button" title="终端" onClick={() => setTerminalOpen(!terminalOpen)}><Icon name="terminal" size={17} /></button>
@@ -545,8 +546,8 @@ export function App() {
       <h2>{deleteTarget.kind === 'main' ? '删除这个会话？' : '删除这条讨论？'}</h2><p>{deleteTarget.kind === 'main' ? '会话记录、全部批注、历史版本和草稿会一并删除，无法撤销。运行中的任务会先停止，工作目录里的文件会保留。' : '讨论记录、草稿和原文标记会一并删除。已经应用的正文改写和历史版本会保留。'}</p>
       <blockquote>{deleteTarget.kind === 'main' ? deleteTarget.title : deleteTarget.quote}</blockquote><div className="settings-actions"><button disabled={deleting} onClick={() => setDeleteTarget(null)}>取消</button><button className="primary" disabled={deleting} onClick={() => void deleteSession()}>{deleting ? '正在删除…' : '删除'}</button></div>
     </section></div>}
-    {runtime.status === 'error' && !settings && <button className="connection-banner" onClick={() => { setPathDraft(state.preferences.codexPath); setSettings(true); }}><Icon name="warning" size={14} /> Codex 连接失败 · 查看详情</button>}
-    {settings && <div className="modal-backdrop" onMouseDown={event => event.target === event.currentTarget && setSettings(false)}><section className="settings-modal" role="dialog" aria-label="Aside 设置"><div className="modal-title"><h2>Aside 设置</h2><button title="关闭设置" onClick={() => setSettings(false)}><Icon name="close" size={17} /></button></div><label>Codex 可执行文件<input value={pathDraft} onChange={event => setPathDraft(event.target.value)} placeholder="/opt/homebrew/bin/codex" /></label><p>沿用本机 Codex 登录与配置。模型和工具由 Codex 提供。</p><div className="runtime-detail"><span>{runtime.version || '未连接'}</span><span>{runtime.account || '尚未读取登录状态'}</span></div>{runtime.error && <pre className="settings-error">{runtime.error}</pre>}<div className="settings-actions"><button className="primary" disabled={!api || runtime.status === 'connecting'} onClick={() => api && void run(async () => { await api.preferences({ codexPath: pathDraft }); await api.connect(pathDraft); })}>连接 Codex</button><button disabled={!api} onClick={() => api && void run(() => api.login())}>登录 ChatGPT</button></div><ShortcutSettings snapshot={snapshot} /><div className="appearance-setting"><span>深色外观</span><button aria-label="切换深色外观" className={`toggle ${ui.dark ? 'on' : ''}`} onClick={() => setUI(previous => ({ ...previous, dark: !previous.dark }))}><span /></button></div><div className="settings-footnote">普通任务沿用本机 Codex 配置；截图与批注自动使用只读流程。<br />每次发送同步主对话的已完成内容，引用原文保留版本。</div></section></div>}
+    {runtime.status === 'error' && !settings && <button className="connection-banner" onClick={() => setSettings(true)}><Icon name="warning" size={14} /> Codex 连接失败 · 查看详情</button>}
+    {settings && <div className="modal-backdrop" onMouseDown={event => event.target === event.currentTarget && setSettings(false)}><section className="settings-modal" role="dialog" aria-label="Aside 设置"><div className="modal-title"><h2>Aside 设置</h2><button title="关闭设置" onClick={() => setSettings(false)}><Icon name="close" size={17} /></button></div><ProviderSettings snapshot={snapshot} /><ShortcutSettings snapshot={snapshot} /><div className="appearance-setting"><span>深色外观</span><button aria-label="切换深色外观" className={`toggle ${ui.dark ? 'on' : ''}`} onClick={() => setUI(previous => ({ ...previous, dark: !previous.dark }))}><span /></button></div><div className="settings-footnote">普通任务沿用 Codex 的工具与审批配置；截图与批注自动使用只读流程。<br />每次发送同步主对话的已完成内容，引用原文保留版本。</div></section></div>}
     {toolDrawer && <div className="drawer-backdrop" onClick={() => setToolDrawer(null)}><section className="tool-drawer" onClick={event => event.stopPropagation()}><div className="modal-title"><h2>{toolDrawer.title}</h2><button title="关闭工具详情" onClick={() => setToolDrawer(null)}><Icon name="close" size={17} /></button></div>{toolDrawer.tools.map(tool => { const live = state.conversations.flatMap(item => item.tools).find(item => item.id === tool.id) ?? tool; return <div className="tool-detail" key={tool.id}><div><strong>{live.title}</strong><span>{live.status}</span></div><pre>{live.detail}</pre>{live.output && <pre className="tool-output">{live.output}</pre>}</div>; })}</section></div>}
   </div>;
 }

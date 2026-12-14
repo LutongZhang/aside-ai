@@ -4,6 +4,14 @@ import { appendFileSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } fr
 import { dirname, join } from 'node:path';
 import { strFromU8, strToU8, unzipSync, zipSync } from 'fflate';
 if (process.argv.includes('--version')) { console.log('codex-cli 0.142.0'); process.exit(0); }
+const override = key => {
+  const value = process.argv.find(arg => arg.startsWith(`${key}=`));
+  return value ? JSON.parse(value.slice(key.length + 1)) : undefined;
+};
+const modelCatalog = override('model_catalog_json');
+const provider = override('model_provider');
+if (modelCatalog && process.env.FAKE_RPC_LOG) appendFileSync(process.env.FAKE_RPC_LOG,
+  JSON.stringify({ launch: { args: process.argv.slice(2), credentialPresent: Boolean(process.env.ASIDE_MODEL_API_KEY) } }) + '\n');
 const send = message => process.stdout.write(JSON.stringify(message) + '\n');
 const lockDirectory = process.env.FAKE_RPC_LOG && join(dirname(process.env.FAKE_RPC_LOG), 'thread-locks');
 const threads = new Set();
@@ -63,9 +71,15 @@ createInterface({ input: process.stdin }).on('line', line => {
     else if (process.env.FAKE_INITIALIZE_DELAY) setTimeout(() => reply({ userAgent: 'fake-codex' }), Number(process.env.FAKE_INITIALIZE_DELAY));
     else reply({ userAgent: 'fake-codex' });
   }
-  else if (method === 'model/list') reply({ data: [{ model: 'test-model', displayName: 'Test', hidden: false, isDefault: true, supportedReasoningEfforts: [{ reasoningEffort: 'medium' }], defaultReasoningEffort: 'medium', inputModalities: ['text', 'image'] }] });
+  else if (method === 'model/list') reply({ data: modelCatalog
+    ? JSON.parse(readFileSync(modelCatalog, 'utf8')).models.map((model, index) => ({
+      model: model.slug, displayName: model.display_name, hidden: false, isDefault: index === 0,
+      supportedReasoningEfforts: model.supported_reasoning_levels.map(item => ({ reasoningEffort: item.effort })),
+      defaultReasoningEffort: model.default_reasoning_level, inputModalities: model.input_modalities
+    }))
+    : [{ model: 'test-model', displayName: 'Test', hidden: false, isDefault: true, supportedReasoningEfforts: [{ reasoningEffort: 'medium' }], defaultReasoningEffort: 'medium', inputModalities: ['text', 'image'] }] });
   else if (method === 'account/read') reply({ account: { type: 'chatgpt', planType: 'plus' }, requiresOpenaiAuth: true });
-  else if (method === 'config/read') reply({ config: { model: 'test-model', mcp_servers: { external: { enabled: true } } } });
+  else if (method === 'config/read') reply({ config: { model: override('model') ?? 'test-model', model_provider: provider ?? 'openai', mcp_servers: { external: { enabled: true } } } });
   else if (method === 'thread/start') {
     const threadId = `thread-${process.pid}-${++count}`;
     if (claimThread(threadId, id)) reply({ thread: { id: threadId, turns: [] } });
@@ -87,6 +101,16 @@ createInterface({ input: process.stdin }).on('line', line => {
     const turnId = `turn-${process.pid}-${++count}`, threadId = params.threadId, itemId = `answer-${turnId}`;
     turns.set(turnId, threadId);
     const task = params.input[0].text;
+    if (task.startsWith('This is a connection test.')) {
+      reply({ turn: { id: turnId, status: 'inProgress', items: [] } });
+      setTimeout(() => {
+        send({ method: 'item/agentMessage/delta', params: { threadId, turnId, itemId, delta: 'ASIDE_MODEL_OK' } });
+        send({ method: 'turn/completed', params: { threadId, turn: { id: turnId,
+          status: process.env.FAKE_MODEL_TEST_FAIL ? 'failed' : 'completed',
+          error: process.env.FAKE_MODEL_TEST_FAIL ? { message: 'injected provider authentication failure' } : undefined } } });
+      }, 30);
+      return;
+    }
     const direct = task.startsWith('{') ? JSON.parse(task) : undefined;
     if (direct?.kind === 'Aside direct Office editing') {
       reply({ turn: { id: turnId, status: 'inProgress', items: [] } });
@@ -141,7 +165,7 @@ createInterface({ input: process.stdin }).on('line', line => {
       send({ id: `approval-${turnId}`, method: 'item/commandExecution/requestApproval', params: { threadId, turnId, itemId: 'cmd', command: 'touch test.txt', reason: 'test approval' } });
       return;
     }
-    if (params.outputSchema) {
+    if (params.outputSchema || direct?.responseSchema) {
       const context = JSON.parse(task);
       if (context.task === 'PARTIAL_RESPONSE') {
         send({ method: 'item/agentMessage/delta', params: { threadId, turnId, itemId, delta: '{"reply":"已经想好调整方向","replacement":"未完成' } });

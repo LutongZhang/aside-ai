@@ -8,6 +8,8 @@ import { dirname, isAbsolute, join } from 'node:path';
 import { CodexRPC, type RpcMessage } from './rpc.cjs';
 import { codexEnvironment } from './environment.cjs';
 import { Store } from './store.cjs';
+import { Credentials, normalizeProvider, providerId, providerLaunch } from './providers.cjs';
+import { providerLabels, providerModel, providerPreset, type ProviderInput } from '../shared/providers.js';
 import { Documents, DocumentConflict } from './documents.cjs';
 import { officeNamespaces, restoreOfficeNamespaces } from './office-package.cjs';
 import { excelSync } from './excel-sync.cjs';
@@ -51,7 +53,11 @@ export class Service extends EventEmitter {
   private terminalView?: { workspaceId: string; output: string; running: boolean };
   private capabilityRefresh = 0;
   private capabilityTask?: Promise<void>;
-  constructor(public store: Store, public readonly system?: SystemBridge, private shortcutStatus?: () => ShortcutStatus) {
+  private changingProvider = false;
+  private testingProvider = false;
+  private testRPC?: CodexRPC;
+  private launch = { args: [] as string[], env: {} as NodeJS.ProcessEnv };
+  constructor(public store: Store, public readonly system?: SystemBridge, private shortcutStatus?: () => ShortcutStatus, private credentials?: Credentials) {
     super();
     this.documents = new Documents(store);
     for (const rpc of [this.rpc, this.readRPC]) {
@@ -97,9 +103,38 @@ export class Service extends EventEmitter {
     return workspace;
   }
   async connect(path?: string) {
+    this.assertIdle();
+    await this.startConnection(path);
+  }
+  private assertIdle() {
+    if (this.changingProvider || this.testingProvider) throw new Error('模型服务正在配置或测试，请稍候');
     if (this.runtime.status === 'connecting') throw new Error('Codex 正在连接，请稍候');
     if (this.busy.size || this.terminalTask) throw new Error('请先停止正在运行的任务');
-    this.rpc.stop(); this.readRPC.stop(); this.loaded.clear(); this.readStarting = undefined;
+  }
+  async configureProvider(input: ProviderInput) {
+    this.assertIdle();
+    const provider = normalizeProvider(input?.provider);
+    if (typeof input.codexPath !== 'string' || (input.apiKey !== undefined && typeof input.apiKey !== 'string')) throw new Error('模型配置无效');
+    const key = input.apiKey?.trim();
+    if (key && /[\r\n]/.test(key)) throw new Error('API Key 应为单行文本');
+    this.changingProvider = true;
+    try {
+      if (provider.kind !== 'codex') {
+        if (!this.credentials) throw new Error('模型密钥存储不可用');
+        if (key) await this.credentials.save(provider, key);
+        if (!(await this.credentials.read(provider))) throw new Error('请填写此模型服务的 API Key');
+      }
+      const previous = this.store.state.preferences;
+      this.store.state.preferences = { ...previous, provider, codexPath: input.codexPath.trim(),
+        model: provider.kind === 'codex' ? (previous.provider?.kind && previous.provider.kind !== 'codex' ? '' : previous.model) : provider.model,
+        effort: provider.kind === 'codex' ? 'medium' : providerModel(provider)?.defaultEffort ?? '' };
+      try { await this.store.save(); }
+      catch (error) { this.store.state.preferences = previous; throw error; }
+      await this.startConnection();
+    } finally { this.changingProvider = false; }
+  }
+  private async startConnection(path?: string) {
+    this.rpc.stop(); this.readRPC.stop(); this.loaded.clear(); this.loadedContext.clear(); this.readStarting = undefined;
     this.capabilityRefresh++;
     this.runtime = { status: 'connecting', version: '', account: '', models: [] };
     this.publish();
@@ -113,7 +148,8 @@ export class Service extends EventEmitter {
       if (!executable) throw new Error('未找到 Codex。请安装 Codex CLI，或在设置中填写可执行文件的绝对路径');
       const { stdout } = await exec(executable, ['--version'], { timeout: 10000, env: codexEnvironment(executable) });
       this.executable = executable;
-      await this.rpc.start(executable);
+      this.launch = await providerLaunch(this.store.directory, this.store.state.preferences.provider, this.credentials);
+      await this.rpc.start(executable, this.launch.args, undefined, this.launch.env);
       this.runtime.version = stdout.trim();
       await this.refreshCapabilities();
     } catch (error: any) {
@@ -137,7 +173,11 @@ export class Service extends EventEmitter {
       this.config = config.config ?? {};
       this.runtime = {
         status: 'ready', version: this.runtime.version,
-        account: account.account?.type === 'chatgpt' ? `ChatGPT · ${account.account.planType}` : account.account?.type === 'apiKey' ? 'API Key' : account.account?.type ?? (account.requiresOpenaiAuth ? '尚未登录' : '本机模型配置'),
+        account: providerId(this.store.state.preferences.provider)
+          ? `${this.store.state.preferences.provider!.kind === 'custom' ? new URL(this.store.state.preferences.provider!.baseUrl).host : providerLabels[this.store.state.preferences.provider!.kind]} · API Key 已配置`
+          : account.account?.type === 'chatgpt' ? `ChatGPT · ${account.account.planType}` : account.account?.type === 'apiKey' ? 'API Key' : account.account?.type ?? (account.requiresOpenaiAuth ? '尚未登录' : '本机模型配置'),
+        credentialConfigured: Boolean(providerId(this.store.state.preferences.provider)),
+        modelTest: this.runtime.modelTest,
         models: (models.data ?? []).filter((model: any) => !model.hidden).map((model: any) => ({
           id: model.model, name: model.displayName, efforts: model.supportedReasoningEfforts.map((item: any) => item.reasoningEffort),
           defaultEffort: model.defaultReasoningEffort, images: (model.inputModalities ?? []).includes('image')
@@ -535,7 +575,7 @@ export class Service extends EventEmitter {
       if (!this.readStarting) {
         const overrides = readOnlyArguments(this.config);
         // A separate process prevents parent MCP connections leaking into a read-only comment.
-        this.readStarting = this.readRPC.start(this.executable, overrides)
+        this.readStarting = this.readRPC.start(this.executable, [...this.launch.args, ...overrides], undefined, this.launch.env)
           .then(() => {}).catch(error => { this.readRPC.stop(); throw error; })
           .finally(() => { this.readStarting = undefined; });
       }
@@ -552,6 +592,7 @@ export class Service extends EventEmitter {
     const config = readOnly ? (await this.rpc.request('config/read', { cwd, includeLayers: false })).config : {};
     const common = {
       cwd, model: this.store.state.preferences.model || null,
+      modelProvider: providerId(this.store.state.preferences.provider) ?? this.config.model_provider ?? 'openai',
       ...(readOnly ? { approvalPolicy: 'never', sandbox: 'read-only',
         config: { ...readOnlyOverrides(config), ...(browser ? { web_search: 'live' } : {}) } } : {}),
       developerInstructions: `你是 Aside 中的 ${conversation.kind === 'main' ? '主对话' : '原文旁的独立讨论'}。使用中文。${readOnly ? '本次只读解释，禁止修改文件、调用远端写入接口或绕过沙箱。' : conversation.systemFile ? '用户已授权你直接编辑本轮给出的 Office 文件，无需再次确认或返回待应用建议。每轮必须通过文件工具重新读取完整文档，当前文件和选区以本轮输入为准。保留无关内容、公式、格式、图片、图表和文档结构。' : '根据用户任务自行选择工具，遵循 Codex 当前权限和审批规则。'} ${conversation.kind === 'comment' ? '独立保留本讨论历史；同步来的主对话仅作背景，本次 task 决定行动。引用原文版本保持不变。' : ''}`
@@ -569,6 +610,7 @@ export class Service extends EventEmitter {
     await this.store.save();
   }
   async send(input: SendInput) {
+    if (this.changingProvider || this.testingProvider) throw new Error('模型服务正在配置或测试，请稍候');
     const conversation = this.conversation(input.id);
     if (this.deleting.has(input.id)) throw new Error('这条讨论正在删除');
     if (!input.text?.trim() && !input.images?.length) throw new Error('请输入问题');
@@ -718,6 +760,10 @@ export class Service extends EventEmitter {
       });
       if (!conversation.documentId && !conversation.systemTarget && conversation.messages.filter(item => item.role === 'user').length === 1) conversation.title = input.text.trim().slice(0, 32) || '图片讨论';
       this.publish(true);
+      const structured = !task.fileContext && Boolean(parent || task.systemTarget);
+      const supportsSchema = providerPreset(this.store.state.preferences.provider?.kind ?? 'codex')?.supportsOutputSchema !== false;
+      // Providers without json_schema receive the same format in the prompt; replies still undergo local validation.
+      if (structured && !supportsSchema) textInput = JSON.stringify({ ...JSON.parse(textInput), responseSchema: commentSchema });
       const requestInput: any[] = [{ type: 'text', text: textInput, text_elements: [] }];
       for (const path of input.images ?? []) {
         if (!isAbsolute(path) || !(await stat(path)).isFile()) throw new Error('图片文件不存在');
@@ -732,7 +778,7 @@ export class Service extends EventEmitter {
         clientUserMessageId: userId, model: this.store.state.preferences.model || null,
         effort: this.store.state.preferences.effort || null,
         ...(readOnly ? { approvalPolicy: 'never', sandboxPolicy: { type: 'readOnly', networkAccess: false } } : {}),
-        ...(!task.fileContext && (parent || task.systemTarget) ? { outputSchema: commentSchema } : {}),
+        ...(structured && supportsSchema ? { outputSchema: commentSchema } : {}),
         ...(task.fileContext ? { approvalPolicy: 'on-request', sandboxPolicy: {
           type: 'workspaceWrite', writableRoots: [task.cwd, task.scratch].filter(Boolean),
           networkAccess: Boolean(this.config.sandbox_workspace_write?.network_access),
@@ -958,16 +1004,76 @@ for (const [id, request] of this.pending) if (request.view.conversationId === co
     this.conversation(id).resolved = resolved; await this.store.save(); this.publish();
   }
   async preferences(input: Partial<Store['state']['preferences']>) {
+    if (this.changingProvider || this.testingProvider) throw new Error('模型服务正在配置或测试，请稍候');
+    const provider = this.store.state.preferences.provider;
+    const nextProvider = input.model && provider && provider.kind !== 'codex' ? normalizeProvider({ ...provider, model: input.model }) : provider;
     for (const key of ['model', 'effort', 'codexPath'] as const) if (typeof input[key] === 'string') this.store.state.preferences[key] = input[key]!;
+    if (input.model && provider && provider.kind !== 'codex') {
+      this.store.state.preferences.provider = nextProvider;
+      this.runtime.modelTest = undefined;
+      const model = this.runtime.models.find(item => item.id === input.model);
+      if (model && !model.efforts.includes(this.store.state.preferences.effort)) this.store.state.preferences.effort = model.defaultEffort;
+    }
     await this.store.save(); this.publish();
   }
+  async testProvider() {
+    this.assertIdle();
+    if (this.runtime.status !== 'ready') throw new Error('请先保存配置并连接 Codex');
+    this.testingProvider = true;
+    this.runtime.modelTest = { status: 'testing' }; this.publish();
+    const rpc = new CodexRPC();
+    this.testRPC = rpc;
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      const cwd = join(this.store.directory, 'model-test');
+      await mkdir(cwd, { recursive: true });
+      await rpc.start(this.executable, this.launch.args, cwd, this.launch.env);
+      const { thread } = await rpc.request('thread/start', {
+        cwd, model: this.store.state.preferences.model || null,
+        modelProvider: providerId(this.store.state.preferences.provider) ?? this.config.model_provider ?? 'openai',
+        approvalPolicy: 'never', sandbox: 'read-only', ephemeral: true
+      });
+      let answer = '';
+      const completed = new Promise<void>((resolve, reject) => {
+        timer = setTimeout(() => reject(new Error('模型测试超时，请检查服务地址和网络后重试')), 120000);
+        rpc.on('disconnected', reject);
+        rpc.on('request', (message: RpcMessage) => rpc.reject(message.id!, '模型连接测试不执行外部工具'));
+        rpc.on('notification', (message: RpcMessage) => {
+          const params = message.params;
+          if (params?.threadId !== thread.id) return;
+          if (message.method === 'item/agentMessage/delta') answer += params.delta;
+          if (message.method === 'item/completed' && params.item?.type === 'agentMessage' && !answer) answer = params.item.text ?? '';
+          if (message.method === 'turn/completed') {
+            if (params.turn.status !== 'completed') reject(new Error(params.turn.error?.message ?? '模型请求失败'));
+            else if (!answer.includes('ASIDE_MODEL_OK')) reject(new Error('模型已回复，但未完成预期测试，请检查模型兼容性'));
+            else resolve();
+          }
+        });
+      });
+      // Attach both handlers before starting; failed starts must not leave a pending rejection.
+      await Promise.all([completed, rpc.request('turn/start', {
+        threadId: thread.id, model: this.store.state.preferences.model || null,
+        effort: this.store.state.preferences.effort || null,
+        input: [{ type: 'text', text: 'This is a connection test. Do not call any tools. Reply with exactly ASIDE_MODEL_OK.', text_elements: [] }],
+        approvalPolicy: 'never', sandboxPolicy: { type: 'readOnly', networkAccess: false }
+      }, 0)]);
+      this.runtime.modelTest = { status: 'passed' };
+    } catch (error: any) {
+      this.runtime.modelTest = { status: 'failed', error: error.message };
+      throw error;
+    } finally {
+      clearTimeout(timer); rpc.stop(); this.testRPC = undefined; this.testingProvider = false; this.publish();
+    }
+  }
   async login() {
+    if (providerId(this.store.state.preferences.provider)) throw new Error('当前模型使用 API Key，请在设置中配置；ChatGPT 登录用于本机 Codex');
     if (!this.rpc.ready) await this.connect();
     const result = await this.rpc.request('account/login/start', { type: 'chatgpt' });
     if (result.authUrl) this.emit('open-url', result.authUrl);
     this.emitEvent({ type: 'notice', text: '已在浏览器打开 Codex 登录，完成后返回 Aside' });
   }
   async terminal(input: { workspaceId: string; command: string }) {
+    if (this.changingProvider || this.testingProvider) throw new Error('模型服务正在配置或测试，请稍候');
     if (this.terminalTask) throw new Error('终端命令仍在运行');
     if (!input.command.trim()) return;
     if (this.writing.has(input.workspaceId)) throw new Error('这个目录已有修改任务');
@@ -1007,7 +1113,7 @@ for (const [id, request] of this.pending) if (request.view.conversationId === co
   }
   async close() {
     clearTimeout(this.timer);
-    this.rpc.stop(); this.readRPC.stop();
+    this.rpc.stop(); this.readRPC.stop(); this.testRPC?.stop();
     await Promise.all([...this.busy.values()].map(task => task.finishing));
     await this.revisionTail;
     await this.store.save(); await this.store.flush();

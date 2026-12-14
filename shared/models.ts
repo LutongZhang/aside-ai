@@ -1,6 +1,7 @@
 import type { DocumentRecord, DocumentSelection, DocumentView, DocumentProposal } from './documents.js';
 import type { SystemSelection, SystemStatus, SystemProposal, SystemFileContext, SystemFileEdit, ScreenshotFocus, ScreenshotSnapshot, ScreenshotCommit } from './system.js';
 import type { Shortcuts, ShortcutStatus } from './shortcuts.js';
+import type { ModelProvider, ProviderInput } from './providers.js';
 export type Anchor = { blockId: string; start: number; end: number };
 export type TextLink = { start: number; end: number; href: string };
 export type SourceRange = { start: number; end: number };
@@ -43,7 +44,7 @@ export type State = {
   documents?: DocumentRecord[];
   systemDrafts?: Record<string, string>;
   systemView?: { selectedId?: string; positions: Record<string, number> };
-  preferences: { model: string; effort: string; codexPath: string; shortcuts?: Shortcuts };
+  preferences: { model: string; effort: string; codexPath: string; shortcuts?: Shortcuts; provider?: ModelProvider };
 };
 export type Question = {
   id: string; header: string; question: string; isSecret?: boolean;
@@ -56,6 +57,8 @@ export type PendingRequest = {
 export type Runtime = {
   status: 'disconnected' | 'connecting' | 'ready' | 'error';
   version: string; account: string; error?: string;
+  credentialConfigured?: boolean;
+  modelTest?: { status: 'testing' | 'passed' | 'failed'; error?: string };
   models: { id: string; name: string; efforts: string[]; defaultEffort: string; images: boolean }[];
 };
 export type Snapshot = { state: State; runtime: Runtime; pending: PendingRequest[]; terminal?: { workspaceId: string; output: string; running: boolean }; system?: SystemStatus; shortcuts?: ShortcutStatus };
@@ -75,6 +78,8 @@ export type DesktopAPI = {
   saveUI(content: string): void;
   snapshot(): Promise<Snapshot>;
   connect(codexPath?: string): Promise<void>;
+  configureProvider(input: ProviderInput): Promise<void>;
+  testProvider(): Promise<void>;
   chooseWorkspace(): Promise<Workspace | null>;
   createConversation(workspaceId?: string): Promise<Conversation>;
   createComment(input: CommentInput): Promise<Conversation>;
@@ -115,7 +120,7 @@ export type DesktopAPI = {
   interrupt(id: string): Promise<void>;
   resolve(id: string, resolved: boolean): Promise<void>;
   reply(input: RequestReply): Promise<void>;
-  preferences(input: Partial<Omit<State['preferences'], 'shortcuts'>>): Promise<void>;
+  preferences(input: Partial<Pick<State['preferences'], 'model' | 'effort' | 'codexPath'>>): Promise<void>;
   login(): Promise<void>;
   pickImages(): Promise<string[]>;
   files(workspaceId: string, directory: string): Promise<{ name: string; path: string; directory: boolean }[]>;

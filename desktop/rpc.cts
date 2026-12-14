@@ -13,12 +13,12 @@ export class CodexRPC extends EventEmitter {
   private stderr = '';
   ready = false;
 
-  async start(executable: string, args: string[] = [], cwd?: string) {
+  async start(executable: string, args: string[] = [], cwd?: string, environment: NodeJS.ProcessEnv = {}) {
     if (this.child) throw new Error('Codex 进程已经启动');
     this.stderr = '';
     // Context changes release their thread before another connection resumes it.
     const child = spawn(executable, ['app-server', '--stdio', '-c', 'thread_unload_delay_secs=0', ...args], {
-      cwd, env: codexEnvironment(executable),
+      cwd, env: { ...codexEnvironment(executable), ...environment },
       stdio: 'pipe'
     });
     this.child = child;

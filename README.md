@@ -2,11 +2,11 @@
 
 一款 Mac 桌面 Agent 助手。在 Word、Excel、PowerPoint 旁展开独立讨论，让 Codex 读取完整文件并直接编辑当前选区；也支持在 Aside 的长回答旁追问。
 
-Aside 使用 Electron + React，通过 stdin/stdout JSON-RPC 连接本机 `codex app-server`，沿用 Codex 登录、模型配置和 Agent 运行层。界面中的回答来自 Codex；浏览器独立预览不提供模拟 AI 回复。
+Aside 使用 Electron + React，通过 stdin/stdout JSON-RPC 连接本机 `codex app-server`，沿用 Codex 登录、模型配置和 Agent 运行层。支持本机 Codex、DeepSeek、千问 Qwen、智谱 GLM、Kimi 和自定义 Responses API 服务。界面中的回答来自实际模型；浏览器独立预览不提供模拟 AI 回复。
 
 ## 启动
 
-要求 macOS Apple Silicon、Node.js 22+、Xcode Command Line Tools（编译 Swift 系统桥）、已安装并登录的 Codex CLI。本版按 **Codex 0.174.0** 的实际协议适配；其他版本需要重新验证。
+要求 macOS Apple Silicon、Node.js 22+、Xcode Command Line Tools（编译 Swift 系统桥）、已安装的 Codex CLI；使用本机 Codex 服务时需登录。主体按 **Codex 0.174.0** 的实际协议适配，新增国产模型目录也已通过 **0.177.4** 实际加载验证。
 
 ```bash
 npm install
@@ -25,6 +25,33 @@ npm run desktop:dev
 开发模式使用 `127.0.0.1:4174` 和项目内 `.aside-dev-data/`，正式 App 的 Aside 数据位于 `~/Library/Application Support/Aside/`。Codex 自己的会话、认证和配置仍由 Codex 管理。
 
 ## 工作方式
+
+### 模型服务（0.5.16）
+
+打开左下角设置，在「模型服务」中选择：
+
+- **本机 Codex**：沿用本机登录、模型和配置，可继续使用 ChatGPT 订阅。
+- **DeepSeek**：填写官方 API Key，选择 `deepseek-flash` 或 `deepseek-v4-pro`，点击「保存并连接」。Flash 支持图片和截图；V4 Pro 仅支持文字。主窗口顶部可切换模型以及 low / high / max 推理强度。
+- **千问 Qwen**：填写百炼按量计费 API Key，支持 `qwen4-max`、`qwen3.8-max`、`qwen3.8-flash`、`qwen3.7-max`、`qwen3.7-plus`、`qwen3.6-flash`。默认使用北京地域兼容地址，可改为所在地域的百炼专属域名。`qwen3.7-max` 仅文字，其余预设支持图片。Coding Plan 的 Chat Completions 接口不适用于当前 Codex 接入。
+- **智谱 GLM**：填写智谱开放平台 API Key，支持 `glm-5.4`、`glm-5.3`、`glm-5.2`。使用独立 Responses 地址 `https://open.bigmodel.cn/api/v1`；`glm-5.4` 支持图片，其余预设仅文字。
+- **Kimi**：填写 Moonshot API Key，支持 `kimi-k3.1-pro`、`kimi-k3.1-pro-highspeed`、`kimi-k3`，均支持图片。使用 `https://api.moonshot.cn/v1`。
+- **自定义 Responses 服务**：填写服务基础地址、模型 ID 和 API Key，按模型的实际能力选择图片支持。服务必须实现 Codex 可使用的 `/responses` 接口；仅提供 Chat Completions 的服务不能直接接入。
+
+「测试模型」会发送一条简短真实请求，收到预期回复后才显示通过，并使用服务额度。保存与连接只证明 Codex 已加载配置，不代表远端鉴权和模型调用已经成功。
+
+API Key 通过 Electron `safeStorage` 使用系统钥匙串加密，单独保存在 Aside 数据目录的 `credentials/` 中，不进入会话状态、界面快照或命令行参数。留空会沿用**同一服务地址**已保存的密钥；切换到不同地址需要单独填写。配置只作用于 Aside 启动的 Codex 进程，不覆盖 `~/.codex/config.toml`。
+
+主对话与只读批注使用相同的服务、模型目录和密钥。切换服务时保留会话记录和原 thread，后续请求明确使用新服务；运行中的任务或终端命令需要先结束。Agent 的文件工具与审批继续由 Codex 提供，实际模型质量和工具调用支持取决于服务。
+
+DeepSeek 原生接入依据：[Responses API](https://api-docs.deepseek.com/guides/responses_api/) · [官方 Codex 接入说明](https://api-docs.deepseek.com/quick_start/agent_integrations/codex/)。
+
+新增服务依据：[百炼 Codex 配置与模型目录](https://help.aliyun.com/zh/model-studio/codex) · [智谱 Responses](https://docs.bigmodel.cn/cn/guide/develop/responses/introduction) · [Kimi Responses](https://platform.kimi.com/docs/api/responses)。设置与 Codex 模型目录共用预设，按模型提供实际图片能力及推理档位；更换模型时自动纠正不支持的推理档位。
+
+GLM Responses 仅提供 text / json_object 格式；批注将回复结构放入提示词，并继续校验返回内容，不发送不支持的 json_schema 参数。
+
+0.5.16 的 123 项集成测试通过，覆盖新增服务的模型能力、主对话与批注、跨服务 thread 恢复及密钥隔离。三个模型目录均通过真实 Codex 加载；安装版已验证设置切换、图片提示、密钥加密和重启恢复。
+
+0.5.15 已完成真实 DeepSeek 回复、文件创建、同 thread 多轮读取外部修改、独立只读批注及安装版加密密钥重启验证。新增 Qwen / GLM / Kimi 没有可用 API Key，远端鉴权、模型回复和工具调用需在配置真实密钥后用「测试模型」及实际任务验证。升级保留当前服务选择、会话和草稿。
 
 ### 系统助手（0.5.14）
 
