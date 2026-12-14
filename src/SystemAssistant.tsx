@@ -31,6 +31,7 @@ export function SystemAssistant() {
   const [notice, setNotice] = useState('');
   const [sending, setSending] = useState(false);
   const reader = useRef<HTMLDivElement>(null);
+  const composer = useRef<HTMLTextAreaElement>(null);
   const positions = useRef<Record<string, number>>({});
   const pendingDrafts = useRef(new Map<string, number>());
   const localDrafts = useRef<Record<string, string>>({});
@@ -42,6 +43,10 @@ export function SystemAssistant() {
   const draftId = conversation?.id ?? '';
   const status = snapshot?.system;
   const ready = snapshot?.runtime.status === 'ready';
+  const visual = conversation?.systemTarget?.visual;
+  const questions = visual
+    ? ['解释这个界面', '这个报错是什么意思？', '接下来怎么做？', '总结当前内容']
+    : ['这是谁？', '解释这段内容', '总结重点', '补充背景'];
   const act = async (work: () => Promise<unknown>) => { try { await work(); } catch (error: any) { setNotice(error.message); } };
   const saveDraft = async (id: string, text: string) => {
     localDrafts.current[id] = text;
@@ -137,9 +142,9 @@ export function SystemAssistant() {
       scrollTimer.current = setTimeout(() => { void act(() => savePosition(id)); }, 250);
     }}>
       {!status?.enabled && <section className="system-onboarding"><h2>在你工作的地方，讨论。</h2><p>直接在下方提问即可。启用系统助手后，Codex 会读取当前 Office 文件和选区，按你的要求直接编辑文档。</p><button className="primary" disabled={!api} onClick={() => api && void act(() => api.systemEnable(true))}>启用系统助手</button></section>}
-      {status?.enabled && !status.trusted && !conversation?.systemFile && <section className="system-onboarding"><h2>在原应用中使用助手</h2><p>Office 通过自动化权限读取完整文件和当前选区。其他文字应用需要在 macOS「隐私与安全性 → 辅助功能」中授权 Aside。</p><button className="primary" onClick={() => api && void act(() => api.systemPermission())}>打开权限设置</button><button onClick={() => api && void act(() => api.systemRefresh())}>已授权，重新检查</button></section>}
-      {status?.enabled && status.trusted && !conversation && <section className="system-onboarding"><h2>直接提问，或在原文旁讨论。</h2><p>在原应用选中内容后按 <kbd>⌘⇧Enter</kbd>。通用文字应用还可使用选区旁的「问 Aside」。</p><p>Word、Excel、PPT 支持完整文件上下文和直接编辑；Excel 可选择空单元格、多区域或整行整列。</p></section>}
-      {conversation?.systemFile ? <section className="system-reference"><div><strong>{conversation.systemFile.app}</strong><span>{conversation.systemFile.selection.label}</span></div><small title={conversation.systemFile.path}>{conversation.systemFile.path}</small>{conversation.systemFile.selection.text && <blockquote>{conversation.systemFile.selection.text}</blockquote>}<div className="system-reference-footer"><small>完整文件上下文 · 直接编辑</small><button onClick={() => api && void act(() => api.systemReturn(conversation.id))}>回到原文 <Icon name="locate" size={13} /></button></div></section> : conversation?.systemTarget && <section className="system-reference"><div><strong>{conversation.systemTarget.app}</strong><span>{conversation.systemTarget.label}</span></div><small title={conversation.systemTarget.document}>{conversation.systemTarget.document}</small><blockquote>{conversation.systemTarget.text}</blockquote><small>固定的原文引用 · 每条讨论独立保留历史</small></section>}
+      {status?.enabled && !status.trusted && !conversation?.systemFile && !visual && <section className="system-onboarding"><h2>在原应用中使用助手</h2><p>Office 通过自动化权限读取完整文件和当前选区。其他文字应用需要辅助功能权限；读不到选文时，可通过屏幕录制权限提供原窗口截图。</p><button className="primary" onClick={() => api && void act(() => api.systemPermission())}>打开权限设置</button><button onClick={() => api && void act(() => api.systemRefresh())}>已授权，重新检查</button></section>}
+      {status?.enabled && status.trusted && !conversation && <section className="system-onboarding"><h2>直接提问，或在原文旁讨论。</h2><p>在原应用中按 <kbd>⌘⇧Enter</kbd> 打开助手。网页选文提供正文；其他软件提供原窗口截图和可读文字，没有选文也可以提问。输入问题，或点选下方的问题再编辑，发送后开始回答。</p><p>Word、Excel、PPT 支持完整文件上下文和直接编辑；Excel 可选择空单元格、多区域或整行整列。</p></section>}
+      {conversation?.systemFile ? <section className="system-reference"><div><strong>{conversation.systemFile.app}</strong><span>{conversation.systemFile.selection.label}</span></div><small title={conversation.systemFile.path}>{conversation.systemFile.path}</small>{conversation.systemFile.selection.text && <blockquote>{conversation.systemFile.selection.text}</blockquote>}<div className="system-reference-footer"><small>完整文件上下文 · 直接编辑</small><button onClick={() => api && void act(() => api.systemReturn(conversation.id))}>回到原文 <Icon name="locate" size={13} /></button></div></section> : conversation?.systemTarget && <section className="system-reference"><div><strong>{conversation.systemTarget.app}</strong><span>{conversation.systemTarget.label}</span></div><small title={conversation.systemTarget.document}>{conversation.systemTarget.document}</small>{conversation.systemTarget.url && <small title={conversation.systemTarget.url}>{conversation.systemTarget.url}</small>}{conversation.systemTarget.text && <blockquote>{conversation.systemTarget.text}</blockquote>}<small>{visual ? `已捕获原窗口${visual.images.length > 1 ? '和选区近景' : ''} · 发送前更新` : conversation.systemTarget.adapter === 'browser' ? conversation.systemTarget.page ? '已读取网页正文 · 提问后按需查询' : '已保留选文 · 提问后按需查询' : '固定的原文引用 · 每条讨论独立保留历史'}</small>{visual && <small>截图时间：{new Date(visual.capturedAt).toLocaleTimeString()}{visual.filePath ? ' · 已识别原文件' : ''}</small>}</section>}
       {conversation?.messages.map(message => <article className={`system-message ${message.role}`} key={message.id}>
         <div className="system-message-label">{message.role === 'user' ? '你' : 'Aside'}{message.status === 'failed' || message.status === 'interrupted' ? ' · 未完成' : ''}</div>
         {message.role === 'user' ? <p>{message.text}</p> : blocks(message.text, message.id).map(block => <p className={block.kind} key={block.id}>{block.text}</p>)}
@@ -157,7 +162,13 @@ export function SystemAssistant() {
     <form className="system-composer" onSubmit={event => {
       event.preventDefault(); void send();
     }}>
-      <textarea aria-label="向 Aside 提问" placeholder="直接提问，或说说你想怎样修改…" value={drafts[draftId] ?? ''} disabled={!api || sending}
+      {(conversation?.systemTarget?.adapter === 'browser' || visual) && <div className="system-questions" aria-label="问题选项">
+        {questions.map(question => <button type="button" key={question} disabled={!api || sending || !!conversation?.activeTurn} onClick={() => {
+          if (api) void act(() => saveDraft(draftId, question));
+          composer.current?.focus();
+        }}>{question}</button>)}
+      </div>}
+      <textarea ref={composer} aria-label="向 Aside 提问" placeholder={conversation?.systemTarget?.adapter === 'browser' || visual ? '想问什么？也可以点选问题后编辑…' : '直接提问，或说说你想怎样修改…'} value={drafts[draftId] ?? ''} disabled={!api || sending}
       onKeyDown={event => {
         if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
           event.preventDefault(); event.currentTarget.form?.requestSubmit();
@@ -166,19 +177,26 @@ export function SystemAssistant() {
         const text = event.target.value, id = draftId;
         if (api) void act(() => saveDraft(id, text));
       }} />
-      <div><small>{conversation?.systemFile ? '直接修改当前文档 · Enter 发送' : conversation?.systemTarget?.adapter === 'accessibility' ? '建议由你确认后应用' : 'Enter 发送 · Shift+Enter 换行'}</small>{conversation?.activeTurn ? <button type="button" onClick={() => api && void act(() => api.interrupt(conversation.id))}>停止</button> : <button className="primary" disabled={!ready || sending || !drafts[draftId]?.trim()}>发送</button>}</div>
+      <div><small>{conversation?.systemFile ? '直接修改当前文档 · Enter 发送' : conversation?.systemTarget?.writable ? '建议由你确认后应用' : 'Enter 发送 · Shift+Enter 换行'}</small>{conversation?.activeTurn ? <button type="button" onClick={() => api && void act(() => api.interrupt(conversation.id))}>停止</button> : <button className="primary" disabled={!ready || sending || !drafts[draftId]?.trim()}>发送</button>}</div>
     </form>
   </div>;
 }
 export function SystemBubble() {
   const [snapshot, setSnapshot] = useState<Snapshot>();
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
   useEffect(() => {
     if (!api) return;
     void api.snapshot().then(setSnapshot);
     return api.subscribe(event => { if (event.type === 'snapshot') setSnapshot(event.snapshot); });
   }, []);
-  return <button className="system-bubble" disabled={!snapshot?.system?.selection} onClick={() => {
+  useEffect(() => { setError(''); }, [snapshot?.system?.selection?.id]);
+  return <button className="system-bubble" title={error || undefined} disabled={busy || !snapshot?.system?.selection} onClick={async () => {
     const id = snapshot?.system?.selection?.id;
-    if (id && api) void api.systemDiscuss(id).catch(() => {});
-  }}><Icon name="chat" size={14} /> 问 Aside</button>;
+    if (!id || !api || busy) return;
+    setBusy(true); setError('');
+    try { await api.systemDiscuss(id); }
+    catch (error: any) { setError(error.message); }
+    finally { setBusy(false); }
+  }}><Icon name="chat" size={14} /> {busy ? '打开中…' : '问 Aside'}</button>;
 }

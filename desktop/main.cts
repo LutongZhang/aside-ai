@@ -9,7 +9,7 @@ import { forgetConversation, forgetDiscussion } from '../shared/discussions.js';
 import { discussionDirectory } from '../shared/system-discussions.js';
 import { SystemAssistant } from './system.cjs';
 import type { SystemSelection } from '../shared/system.js';
-import type { DesktopEvent } from '../shared/models.js';
+import type { Conversation, DesktopEvent } from '../shared/models.js';
 
 if (process.env.ASIDE_DATA_DIR) app.setPath('userData', resolve(process.env.ASIDE_DATA_DIR));
 app.setName('Aside');
@@ -18,7 +18,7 @@ let service: Service;
 let closing = false;
 let uiState: string | null = null;
 let uiDirty = false;
-const system = new SystemAssistant();
+const system = new SystemAssistant(join(app.getPath('userData'), 'window-context'));
 let panel: BrowserWindow | undefined;
 let bubble: BrowserWindow | undefined;
 let directory: BrowserWindow | undefined;
@@ -26,6 +26,7 @@ let directoryPath: string | undefined;
 let tray: Tray | undefined;
 let panelId: string | undefined;
 let currentSelection: SystemSelection | undefined;
+const openingSelections = new Map<string, Promise<Conversation>>();
 const trustedWindows = new Set<BrowserWindow>();
 
 function trusted(event: Electron.IpcMainEvent | Electron.IpcMainInvokeEvent) {
@@ -66,6 +67,7 @@ async function showPanel(id?: string) {
       backgroundColor: '#fafafa',
       webPreferences: { preload: join(__dirname, 'preload.cjs'), contextIsolation: true, nodeIntegration: false, sandbox: true }
     });
+    panel.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
     secureWindow(panel);
     panel.on('close', event => { if (!closing) { event.preventDefault(); panel?.hide(); } });
     panel.on('closed', () => { panel = undefined; });
@@ -73,6 +75,12 @@ async function showPanel(id?: string) {
   }
   bubble?.hide();
   directory?.hide();
+  const target = id && service.store.state.conversations.find(item => item.id === id)?.systemTarget;
+  if (target && (target.adapter === 'browser' || target.visual)) {
+    const point = target.bounds ?? target.visual?.bounds ?? screen.getCursorScreenPoint();
+    const area = screen.getDisplayNearestPoint({ x: Math.round(point.x), y: Math.round(point.y) }).workArea;
+    panel.setPosition(Math.round(area.x + Math.max(0, area.width - panel.getBounds().width - 16)), area.y + 16);
+  }
   panel.show();
   panel.focus();
   if (panelId) panel.webContents.send('aside:event', { type: 'system-discussion', id: panelId });
@@ -102,8 +110,26 @@ async function showDirectory() {
 }
 async function captureDiscussion() {
   const target = await system.capture();
-  const conversation = await service.createSystemDiscussion(target, true);
-  await showPanel(conversation.id); return conversation;
+  return discussSelection(target.id);
+}
+function discussSelection(id: string): Promise<Conversation> {
+  const pending = openingSelections.get(id);
+  if (pending) return pending;
+  if (!currentSelection || currentSelection.id !== id || !system.status.enabled) return Promise.reject(new Error('选区已变化，请重新选择'));
+  const work = (async () => {
+    const target = await system.pin(id);
+    const conversation = await service.createSystemDiscussion(target, true);
+    await showPanel(conversation.id);
+    return conversation;
+  })().catch(async error => {
+    await showPanel().catch(() => {});
+    const report = () => broadcast({ type: 'notice', text: error.message });
+    if (panel?.webContents.isLoading()) panel.webContents.once('did-finish-load', report);
+    else report();
+    throw error;
+  }).finally(() => { openingSelections.delete(id); });
+  openingSelections.set(id, work);
+  return work;
 }
 function selectionBubble(selection?: SystemSelection) {
   currentSelection = selection;
@@ -208,13 +234,7 @@ function registerIPC() {
     systemView: input => service.saveSystemView(input),
     systemReturn: id => service.returnSystemFile(id),
     showMain: () => { directory?.hide(); if (!window) createWindow(); window?.show(); window?.focus(); },
-    systemDiscuss: async id => {
-      if (!currentSelection || currentSelection.id !== id || !system.status.enabled) throw new Error('选区已变化，请重新选择');
-      const target = currentSelection;
-      await system.pin(id);
-      const conversation = await service.createSystemDiscussion(target, true);
-      await showPanel(conversation.id); return conversation;
-    },
+    systemDiscuss: discussSelection,
     systemShow: showPanel,
     systemHide: () => panel?.hide(),
     systemDraft: input => service.saveSystemDraft(input),

@@ -2,7 +2,7 @@ import type { Conversation, State } from './models.js';
 import type { SystemSelection } from './system.js';
 
 export const isSystemDiscussion = (item: Conversation) => !!(item.systemTarget || item.systemAssistant);
-export const discussionTitle = (item: Conversation) => item.messages.find(message => message.role === 'user')?.text.trim().slice(0, 48) || item.title;
+export const discussionTitle = (item: Conversation) => item.systemTarget?.adapter === 'browser' ? item.title : item.messages.find(message => message.role === 'user')?.text.trim().slice(0, 48) || item.title;
 export const discussionPath = (item: Conversation) => item.systemFile?.path ?? item.systemTarget?.file?.path;
 export const discussionLocation = (item: Conversation) => item.systemFile?.selection.label ?? item.systemTarget?.label ?? '独立讨论';
 export const discussionTime = (item: Conversation) => Math.max(item.createdAt, ...item.messages.map(message => message.createdAt));
@@ -13,7 +13,7 @@ export function discussionDirectory(state: State, query = '', path?: string) {
   const words = query.trim().toLocaleLowerCase().split(/\s+/).filter(Boolean);
   return state.conversations.filter(isSystemDiscussion).filter(item => {
     if (path && discussionPath(item) !== path) return false;
-    const text = [discussionTitle(item), discussionPath(item), item.systemTarget?.document, discussionLocation(item)].join(' ').toLocaleLowerCase();
+    const text = [discussionTitle(item), discussionPath(item), item.systemTarget?.document, item.systemTarget?.url, discussionLocation(item)].join(' ').toLocaleLowerCase();
     return words.every(word => text.includes(word));
   }).sort((a, b) => discussionTime(b) - discussionTime(a));
 }
@@ -33,5 +33,8 @@ export function sameSystemSelection(item: Conversation, target: SystemSelection)
     return JSON.stringify(key(file.selection)) === JSON.stringify(key(target.file.selection));
   }
   const old = item.systemTarget;
-  return !!old && old.bundleId === target.bundleId && old.document === target.document && old.label === target.label && old.text === target.text;
+  if (old?.window || target.window) {
+    if (!old?.window || !target.window || JSON.stringify(old.window) !== JSON.stringify(target.window)) return false;
+  }
+  return !!old && old.bundleId === target.bundleId && old.document === target.document && old.url === target.url && old.label === target.label && old.text === target.text;
 }

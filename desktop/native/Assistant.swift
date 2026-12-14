@@ -14,6 +14,17 @@ func element(_ value: CFTypeRef?) -> AXUIElement? {
     return (value as! AXUIElement)
 }
 func string(_ e: AXUIElement, _ name: String) -> String { attr(e, name) as? String ?? "" }
+func parameter(_ e: AXUIElement, _ name: String, _ value: CFTypeRef) -> CFTypeRef? {
+    var result: CFTypeRef?
+    return AXUIElementCopyParameterizedAttributeValue(e, name as CFString, value, &result) == .success ? result : nil
+}
+func rectBounds(_ value: CFTypeRef?) -> [String: Double]? {
+    guard let value, CFGetTypeID(value) == AXValueGetTypeID() else { return nil }
+    var rect = CGRect.zero
+    guard AXValueGetValue(value as! AXValue, .cgRect, &rect), !rect.isEmpty,
+          rect.minX.isFinite, rect.minY.isFinite, rect.width.isFinite, rect.height.isFinite else { return nil }
+    return ["x": rect.minX, "y": rect.minY, "width": rect.width, "height": rect.height]
+}
 func quoted(_ s: String) -> String {
     "\"" + s.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"") + "\""
 }
@@ -37,7 +48,7 @@ func list(_ d: NSAppleEventDescriptor) -> [String] {
     return (1...d.numberOfItems).map { d.atIndex($0)?.stringValue ?? "" }
 }
 struct Target {
-    let info: [String: Any]
+    var info: [String: Any]
     let pid: pid_t
     let ax: AXUIElement?
     let window: AXUIElement?
@@ -45,6 +56,14 @@ struct Target {
     let value: String
     let range: CFRange
     let native: [String]
+    let webArea: AXUIElement?
+}
+func webpageText(_ web: AXUIElement) -> String? {
+    guard let start = attr(web, "AXStartTextMarker"), let end = attr(web, "AXEndTextMarker"),
+          let range = parameter(web, "AXTextMarkerRangeForUnorderedTextMarkers", [start, end] as CFArray),
+          let text = parameter(web, "AXStringForTextMarkerRange", range) as? String,
+          !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+    return text
 }
 final class Assistant {
     var targets: [String: Target] = [:]
@@ -55,6 +74,19 @@ final class Assistant {
     var ownPID: pid_t = 0
     var lastExternal: pid_t?
     var workbookSnapshots: [String: Data] = [:]
+    var browserReady: [pid_t: Date] = [:]
+    func prepareBrowser(_ app: NSRunningApplication) -> Date? {
+        guard ["com.google.Chrome", "com.microsoft.edgemac", "com.brave.Browser",
+               "company.thebrowser.Browser", "com.vivaldi.Vivaldi"].contains(app.bundleIdentifier ?? "") else { return nil }
+        if browserReady[app.processIdentifier] == nil {
+            let ax = AXUIElementCreateApplication(app.processIdentifier)
+            AXUIElementSetMessagingTimeout(ax, 1)
+            // Allow Chromium's two-second debounce plus one monitor interval for the renderer's AX tree.
+            AXUIElementSetAttributeValue(ax, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
+            browserReady[app.processIdentifier] = Date().addingTimeInterval(2.8)
+        }
+        return browserReady[app.processIdentifier]
+    }
     func trackApplication() {
         guard let app = NSWorkspace.shared.frontmostApplication,
               app.processIdentifier != ownPID, app.processIdentifier != ProcessInfo.processInfo.processIdentifier,
@@ -77,53 +109,106 @@ final class Assistant {
                 "text": selection["text"] ?? "", "label": selection["label"]!, "adapter": selection["kind"]!,
                 "writable": true, "capturedAt": file["capturedAt"]!, "file": file]
             targets[id] = Target(info: info, pid: app.processIdentifier, ax: nil, window: nil,
-                                 windowTitle: "", value: "", range: CFRange(location: 0, length: 0), native: [])
+                                 windowTitle: "", value: "", range: CFRange(location: 0, length: 0), native: [], webArea: nil)
             return info
         }
-        guard AXIsProcessTrusted() else { try fail("请在系统设置 → 隐私与安全性 → 辅助功能中授权 Aside") }
+        let trusted = AXIsProcessTrusted()
+        if !office && !trusted { try fail("辅助功能权限未授权") }
+        if trusted, office, let ready = prepareBrowser(app), ready.timeIntervalSinceNow > 0 {
+            // Only the first explicit capture waits; monitoring keeps polling without blocking.
+            Thread.sleep(forTimeInterval: max(0, ready.timeIntervalSinceNow))
+            guard NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier else {
+                try fail("原应用已切换，请重新选中文字后按 ⌘⇧Enter")
+            }
+        }
         let axApp = AXUIElementCreateApplication(app.processIdentifier)
         AXUIElementSetMessagingTimeout(axApp, 1)
-        let focused = element(attr(axApp, kAXFocusedUIElementAttribute))
-        let window = element(attr(axApp, kAXFocusedWindowAttribute))
-        var adapter = "accessibility", text = "", label = "", document = window.map { string($0, kAXTitleAttribute) } ?? ""
+        let browsers = ["com.apple.Safari", "com.google.Chrome", "com.microsoft.edgemac",
+                        "com.brave.Browser", "company.thebrowser.Browser", "org.mozilla.firefox", "com.vivaldi.Vivaldi"]
+        var focused = trusted ? element(attr(axApp, kAXFocusedUIElementAttribute)) : nil
+        let window = trusted ? element(attr(axApp, kAXFocusedWindowAttribute)) : nil
+        if focused == nil, browsers.contains(bundle), let window {
+            // Static webpage selections may have no focused control. Read the window's web area instead.
+            var pending = [window], visited: [AXUIElement] = []
+            while let e = pending.popLast() {
+                if visited.contains(where: { CFEqual($0, e) }) { continue }
+                visited.append(e)
+                if string(e, kAXRoleAttribute) == "AXWebArea" { focused = e; break }
+                pending.append(contentsOf: (attr(e, kAXChildrenAttribute) as? [AXUIElement]) ?? [])
+            }
+        }
+        var adapter = browsers.contains(bundle) ? "browser" : "accessibility", text = "", label = ""
+        let document = window.map { string($0, kAXTitleAttribute) } ?? ""
         var value = "", range = CFRange(location: 0, length: 0), native: [String] = []
         var bounds: [String: Double]?
+        var url: String?
+        var webArea: AXUIElement?
         var writable = false
         do {
-            guard !["com.microsoft.Word", "com.microsoft.Excel", "com.microsoft.Powerpoint"].contains(bundle), let focused,
-                  string(focused, kAXSubroleAttribute) != kAXSecureTextFieldSubrole else { try fail("请在 Office 中选区后按 ⌘⇧Enter") }
+            guard !officeBundles.contains(bundle), let focused else { throw Failure(message: "未读取到选文") }
+            guard string(focused, kAXSubroleAttribute) != kAXSecureTextFieldSubrole else { try fail("无法读取密码选区") }
             text = string(focused, kAXSelectedTextAttribute)
             value = string(focused, kAXValueAttribute)
-            guard let r = attr(focused, kAXSelectedTextRangeAttribute), CFGetTypeID(r) == AXValueGetTypeID(),
-                  AXValueGetValue(r as! AXValue, .cfRange, &range) else { try fail("此应用没有提供可定位的文字选区") }
-            let ns = value as NSString
-            guard range.location >= 0, range.length > 0, range.location + range.length <= ns.length,
-                  ns.substring(with: NSRange(location: range.location, length: range.length)) == text else { try fail("此选区暂不支持精确回写") }
-            var settable = DarwinBoolean(false)
-            AXUIElementIsAttributeSettable(focused, kAXSelectedTextAttribute as CFString, &settable)
-            writable = settable.boolValue
-            var rcopy = range
-            if let rv = AXValueCreate(.cfRange, &rcopy) {
-                var b: CFTypeRef?
-                if AXUIElementCopyParameterizedAttributeValue(focused, kAXBoundsForRangeParameterizedAttribute as CFString, rv, &b) == .success,
-                   let b, CFGetTypeID(b) == AXValueGetTypeID() {
-                    var rect = CGRect.zero
-                    if AXValueGetValue(b as! AXValue, .cgRect, &rect) {
-                        bounds = ["x": rect.minX, "y": rect.minY, "width": rect.width, "height": rect.height]
+            var current: AXUIElement? = focused
+            var visited = Set<CFHashCode>()
+            while let e = current, visited.insert(CFHash(e)).inserted {
+                if string(e, kAXSubroleAttribute) == kAXSecureTextFieldSubrole { try fail("无法读取密码选区") }
+                if string(e, kAXRoleAttribute) == "AXWebArea" {
+                    webArea = e
+                    adapter = "browser"
+                    if let source = attr(e, "AXURL") {
+                        url = (source as? URL)?.absoluteString ?? (source as? String)
                     }
                 }
+                if let marker = attr(e, "AXSelectedTextMarkerRange"),
+                   let selected = parameter(e, "AXStringForTextMarkerRange", marker) as? String, !selected.isEmpty {
+                    // Browser text markers locate selections spanning multiple DOM nodes.
+                    text = selected
+                    if bounds == nil { bounds = rectBounds(parameter(e, "AXBoundsForTextMarkerRange", marker)) }
+                } else if text.isEmpty { text = string(e, kAXSelectedTextAttribute) }
+                if string(e, kAXRoleAttribute) == kAXWindowRole { break }
+                current = element(attr(e, kAXParentAttribute))
             }
-            label = (app.localizedName ?? "应用") + " · 文字选区"
+            if browsers.contains(bundle) { adapter = "browser" }
+            if let r = attr(focused, kAXSelectedTextRangeAttribute), CFGetTypeID(r) == AXValueGetTypeID(),
+               AXValueGetValue(r as! AXValue, .cfRange, &range) {
+                if bounds == nil { bounds = rectBounds(parameter(focused, kAXBoundsForRangeParameterizedAttribute, r)) }
+                let ns = value as NSString
+                if adapter != "browser", range.location >= 0, range.length > 0, range.location <= ns.length,
+                   range.length <= ns.length - range.location,
+                   ns.substring(with: NSRange(location: range.location, length: range.length)) == text {
+                    var settable = DarwinBoolean(false)
+                    AXUIElementIsAttributeSettable(focused, kAXSelectedTextAttribute as CFString, &settable)
+                    writable = settable.boolValue
+                }
+            }
+            label = adapter == "browser" ? "网页选区" : (app.localizedName ?? "应用") + " · 文字选区"
+        } catch {
+            // A missing text interface still permits an explicit window discussion.
+            if (error as? Failure)?.message == "无法读取密码选区" { throw error }
         }
-        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { try fail("请先选中需要讨论的内容") }
+        let hasText = !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        if !hasText {
+            guard office else { try fail("请先选中需要讨论的内容") }
+            writable = false
+            label = "当前窗口"
+        }
         let id = UUID().uuidString
         var info: [String: Any] = ["id": id, "app": app.localizedName ?? bundle, "bundleId": bundle, "document": document,
                                  "text": text, "label": label, "adapter": adapter, "writable": writable,
                                  "capturedAt": Date().timeIntervalSince1970 * 1000]
         if let bounds { info["bounds"] = bounds }
+        if let url { info["url"] = url }
+        // Monitoring only reads the selection; explicit opening captures the surrounding page.
+        if office, let webArea, let text = webpageText(webArea) {
+            info["page"] = ["text": text, "capturedAt": info["capturedAt"]!]
+        }
+        if info["page"] == nil && office {
+            info["window"] = try windowIdentity(app, window)
+        }
         // Keep all discussion targets until quit; active discussions must not be evicted by monitoring.
         targets[id] = Target(info: info, pid: app.processIdentifier, ax: focused, window: window,
-                             windowTitle: window.map { string($0, kAXTitleAttribute) } ?? "", value: value, range: range, native: native)
+                             windowTitle: window.map { string($0, kAXTitleAttribute) } ?? "", value: value, range: range, native: native, webArea: webArea)
         return info
     }
     func apply(_ id: String, _ replacement: String) throws {
@@ -219,6 +304,13 @@ final class Assistant {
                 let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
                 result = ["trusted": AXIsProcessTrustedWithOptions(options)]
             case "capture": result = try capture()
+            case "visualContext":
+                guard let target = params["target"] as? [String: Any], let directory = params["directory"] as? String else { try fail("窗口参数无效") }
+                Task { @MainActor in
+                    do { self.output(["id": id, "result": try await self.visualContext(target, directory)]) }
+                    catch { self.output(["id": id, "error": (error as? Failure)?.message ?? error.localizedDescription]) }
+                }
+                return
             case "fileContext": result = try fileContext(params["target"] as? [String: Any], save: params["save"] as? Bool ?? false) as Any? ?? NSNull()
             case "returnFile":
                 guard let target = params["target"] as? [String: Any] else { try fail("原文参数无效") }
@@ -227,8 +319,22 @@ final class Assistant {
                 guard let target = params["target"] as? [String: Any] else { try fail("文档刷新参数无效") }
                 result = try refreshFile(target, retry: params["retry"] as? Bool ?? false, sync: params["sync"] as? [String: Any])
             case "pin":
-                guard let token = params["id"] as? String, targets[token] != nil else { try fail("选区已变化，请重新选择") }
+                guard let token = params["id"] as? String, var target = targets[token] else { try fail("选区已变化，请重新选择") }
+                // A bubble opens a monitored selection, which has not read the page yet.
+                if target.info["page"] == nil, let web = target.webArea,
+                   let source = attr(web, "AXURL"),
+                   ((source as? URL)?.absoluteString ?? (source as? String)) == target.info["url"] as? String,
+                   let text = webpageText(web) {
+                    target.info["page"] = ["text": text, "capturedAt": Date().timeIntervalSince1970 * 1000]
+                    targets[token] = target
+                }
+                if target.info["page"] == nil && target.info["file"] == nil && target.info["window"] == nil {
+                    guard let app = NSRunningApplication(processIdentifier: target.pid), !app.isTerminated else { try fail("原应用已关闭") }
+                    target.info["window"] = try windowIdentity(app, target.window)
+                    targets[token] = target
+                }
                 pinned.insert(token)
+                result = target.info
             case "apply":
                 guard let token = params["id"] as? String, let replacement = params["replacement"] as? String else { try fail("回写参数无效") }
                 try apply(token, replacement)
@@ -242,6 +348,8 @@ final class Assistant {
     func monitor() {
         trackApplication()
         guard enabled else { return }
+        // Do not show the action while the user is still dragging the selection.
+        if NSEvent.pressedMouseButtons & 1 != 0 { return }
         // Office capture is explicit: do not repeatedly trigger Automation dialogs in the background.
         do {
             let info = try capture(office: false)
@@ -249,7 +357,7 @@ final class Assistant {
             let target = targets[token]!
             let identity = target.ax.map { CFHash($0) } ?? 0
             let geometry = info["bounds"] as? [String: Double] ?? [:]
-            let key = "\(info["bundleId"] ?? "")|\(info["document"] ?? "")|\(target.range.location):\(target.range.length)|\(identity)|\(target.value.hashValue)|\(geometry["x"] ?? 0):\(geometry["y"] ?? 0):\(geometry["width"] ?? 0):\(geometry["height"] ?? 0)"
+            let key = "\(info["bundleId"] ?? "")|\(info["document"] ?? "")|\(info["url"] ?? "")|\(info["text"] ?? "")|\(target.range.location):\(target.range.length)|\(identity)|\(target.value.hashValue)|\(geometry["x"] ?? 0):\(geometry["y"] ?? 0):\(geometry["width"] ?? 0):\(geometry["height"] ?? 0)"
             if key != last {
                 if let previous = monitored, !pinned.contains(previous) { targets.removeValue(forKey: previous) }
                 monitored = token; last = key; output(["event": "selection", "selection": info])

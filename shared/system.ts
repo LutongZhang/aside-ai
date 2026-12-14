@@ -23,10 +23,18 @@ export type ExcelCellValue = { kind: 'empty' } | { kind: 'text' | 'formula'; val
 export type ExcelSync = { changes: { sheet: string; address: string; before: ExcelCellValue; after: ExcelCellValue }[] };
 export type SystemSelection = {
   id: string; app: string; bundleId: string; document: string; text: string;
-  adapter: 'accessibility' | 'word' | 'excel' | 'powerpoint';
+  adapter: 'accessibility' | 'browser' | 'word' | 'excel' | 'powerpoint';
   label: string; capturedAt: number; writable: boolean;
+  url?: string;
+  page?: { text: string; capturedAt: number };
   bounds?: { x: number; y: number; width: number; height: number };
   file?: SystemFileContext;
+  window?: { id: number; pid: number; startedAt: number };
+  visual?: {
+    capturedAt: number; images: string[];
+    bounds: { x: number; y: number; width: number; height: number };
+    text?: string; truncated?: boolean; filePath?: string;
+  };
 };
 export type SystemStatus = {
   supported: boolean; enabled: boolean; trusted: boolean; error?: string;
@@ -40,6 +48,7 @@ export type SystemProposal = {
 export interface SystemBridge {
   status: SystemStatus;
   capture(): Promise<SystemSelection>;
+  visualContext(target: SystemSelection): Promise<SystemSelection>;
   apply(target: SystemSelection, replacement: string): Promise<void>;
   fileContext(target?: SystemFileContext, save?: boolean): Promise<SystemFileContext | undefined>;
   refreshFile(target: SystemFileContext, retry?: boolean, sync?: ExcelSync): Promise<SystemFileRefresh>;

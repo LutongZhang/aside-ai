@@ -8,8 +8,8 @@ if (process.platform === 'darwin') {
   try {
     const result = spawnSync('/usr/bin/swiftc', [
       '-O', '-module-cache-path', cache,
-      'desktop/native/main.swift', 'desktop/native/Assistant.swift', 'desktop/native/Office.swift', '-o', 'dist-desktop/native/aside-assistant',
-      '-framework', 'AppKit', '-framework', 'ApplicationServices'
+      'desktop/native/main.swift', 'desktop/native/Assistant.swift', 'desktop/native/Office.swift', 'desktop/native/Window.swift', '-o', 'dist-desktop/native/aside-assistant',
+      '-framework', 'AppKit', '-framework', 'ApplicationServices', '-framework', 'ScreenCaptureKit'
     ], { stdio: 'inherit' });
     if (result.status !== 0) process.exitCode = result.status ?? 1;
   } finally { rmSync(cache, { recursive: true, force: true }); }

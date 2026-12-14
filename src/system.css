@@ -35,6 +35,8 @@
 .system-composer { border-top:1px solid #e8e8e3; margin-top:auto; padding:14px 18px 16px; }
 .system-composer textarea { width:100%; resize:none; background:transparent; color:inherit; border:0; outline:0; font:inherit; line-height:1.6; min-height:70px; }
 .system-composer > div { display:flex; justify-content:space-between; align-items:center; }
+.system-composer > .system-questions { flex-wrap:wrap; justify-content:flex-start; gap:6px; margin-bottom:12px; }
+.system-questions button { padding:6px 9px; background:#f1f4ec; border-color:#e0e6d8; color:#657758; font-size:12px; }
 .system-composer small { color:#999; font-size:11px; }
 .system-working { display:flex; align-items:center; gap:8px; color:#888; font-size:12px; }
 .system-bubble { width:106px; height:38px; display:flex; align-items:center; justify-content:center; gap:6px; border-radius:19px; background:#292e28; color:#fff; border:1px solid #5c6656; font-size:12px; }

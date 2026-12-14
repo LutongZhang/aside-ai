@@ -2,6 +2,8 @@ import { EventEmitter } from 'node:events';
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { join } from 'node:path';
+import { mkdir, rm } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
 import type { SystemBridge, SystemSelection, SystemStatus, SystemFileContext, SystemFileRefresh, ExcelSync } from '../shared/system.js';
 
 export class SystemAssistant extends EventEmitter implements SystemBridge {
@@ -10,6 +12,7 @@ export class SystemAssistant extends EventEmitter implements SystemBridge {
   private sequence = 0;
   private pending = new Map<number, { resolve: (value: any) => void; reject: (error: Error) => void; timer: NodeJS.Timeout }>();
   private stderr = '';
+  constructor(private readonly imageDirectory: string) { super(); }
   private start() {
     if (!this.status.supported) throw new Error('系统助手第一版支持 macOS');
     if (this.child) return;
@@ -83,10 +86,26 @@ export class SystemAssistant extends EventEmitter implements SystemBridge {
   async capture(): Promise<SystemSelection> {
     if (!this.status.enabled) throw new Error('请先启用系统助手');
     const selection = await this.request('capture');
-    if (!selection.file) this.status.trusted = true;
     this.status.selection = selection; this.emit('selection', selection); return selection;
   }
-  async pin(id: string) { await this.request('pin', { id }); }
+  async pin(id: string): Promise<SystemSelection> {
+    const selection = await this.request('pin', { id });
+    return selection.window && !selection.page ? this.visualContext(selection) : selection;
+  }
+  async visualContext(target: SystemSelection): Promise<SystemSelection> {
+    if (!this.status.enabled) throw new Error('请先启用系统助手');
+    const directory = join(this.imageDirectory, randomUUID());
+    await mkdir(directory, { recursive: true, mode: 0o700 });
+    try {
+      const result = await this.request('visualContext', { target, directory });
+      this.status.error = undefined; this.emit('status', this.status);
+      return result;
+    } catch (error: any) {
+      await rm(directory, { recursive: true, force: true });
+      this.status.error = error.message; this.emit('status', this.status);
+      throw error;
+    }
+  }
   async fileContext(target?: SystemFileContext, save = false): Promise<SystemFileContext | undefined> {
     if (!this.status.supported || !this.status.enabled) {
       if (target) throw new Error('请先启用系统助手以读取当前文档');

@@ -79,6 +79,158 @@ test('system discussions freeze references, isolate threads, and force model exe
     }
   } finally { if (oldLog) process.env.FAKE_RPC_LOG = oldLog; else delete process.env.FAKE_RPC_LOG; }
 }));
+test('browser opening waits for a question, refreshes page context, and follows up without Office capture', () => fixture(async ({ directory, service, bridge, calls }) => {
+  const oldLog = process.env.FAKE_RPC_LOG;
+  process.env.FAKE_RPC_LOG = join(directory, 'rpc.jsonl');
+  const reference = { id: 'browser', app: 'Chrome', bundleId: 'com.google.Chrome', adapter: 'browser',
+    document: '产品讨论', url: 'https://example.com/discussion', label: '网页选区', writable: false,
+    text: '产品：在原文旁分析。\n\n开发：保留选文并继续追问。', capturedAt: 1 };
+  bridge.fileContext = async () => { throw new Error('网页讨论不应读取当前 Office 文件'); };
+  try {
+    await service.connect(resolve('tests/fake-codex.mjs'));
+    const page = { text: `${reference.text}\n验收：先保证选区读取和追问。`, capturedAt: 2 };
+    const captures = await Promise.all([reference, { ...reference, id: 'new-token', page }].map(item => service.createSystemDiscussion(item, true)));
+    assert.equal(captures[0].id, captures[1].id);
+    const conversation = captures[0];
+    assert.equal(conversation.messages.length, 0);
+    assert.equal(conversation.activeTurn, undefined);
+    assert.equal(conversation.threadId, undefined);
+    assert.deepEqual(conversation.systemTarget.page, page);
+    await service.saveSystemDraft({ id: conversation.id, text: '解释这段内容' });
+    assert.equal(conversation.messages.length, 0);
+    await service.send({ id: conversation.id, text: '解释这段内容', mode: 'read' });
+    await waitTurn(service, conversation);
+    assert.equal(conversation.error, undefined);
+    assert.equal(conversation.messages.filter(item => item.role === 'user').length, 1);
+    assert.equal(conversation.messages.at(-1).systemProposal, undefined);
+    const updated = { text: `${page.text}\n补充：保留完整网页上下文。`, capturedAt: 3 };
+    const reopened = await service.createSystemDiscussion({ ...reference, page: updated }, true);
+    assert.equal(reopened.id, conversation.id);
+    assert.equal(conversation.messages.length, 2);
+    const thread = conversation.threadId;
+    await service.send({ id: conversation.id, text: '应该先做哪一步？', mode: 'write' });
+    await waitTurn(service, conversation);
+    assert.equal(conversation.threadId, thread);
+    assert.equal(conversation.mode, 'read');
+    assert.equal(calls.length, 0);
+    const requests = (await readFile(process.env.FAKE_RPC_LOG, 'utf8')).trim().split('\n').map(JSON.parse);
+    const starts = requests.filter(item => item.method === 'turn/start');
+    assert.equal(starts.length, 2);
+    for (const [index, start] of starts.entries()) {
+      assert.equal(start.params.sandboxPolicy.type, 'readOnly');
+      const input = JSON.parse(start.params.input[0].text);
+      assert.equal(input.immutableReference.text, reference.text);
+      assert.equal(input.immutableReference.url, reference.url);
+      assert.deepEqual(input.immutableReference.page, index ? updated : page);
+      assert.match(input.responseInstruction, /replacement 必须为 null/);
+      assert.match(input.responseInstruction, /网页搜索工具/);
+    }
+    const threads = requests.filter(item => item.method === 'thread/start' || item.method === 'thread/resume');
+    assert.equal(threads[0].params.config.web_search, 'live');
+    const otherPage = await service.createSystemDiscussion({ ...reference, id: 'other-page', url: 'https://example.com/other' }, true);
+    assert.notEqual(otherPage.id, conversation.id);
+    const reload = new Store(directory); await reload.load();
+    assert.equal(reload.state.conversations.find(item => item.id === conversation.id).systemTarget.text, reference.text);
+    assert.deepEqual(reload.state.conversations.find(item => item.id === conversation.id).systemTarget.page, updated);
+  } finally { if (oldLog) process.env.FAKE_RPC_LOG = oldLog; else delete process.env.FAKE_RPC_LOG; }
+}));
+test('browser questions can retry after a failed connection or invalid reply', () => fixture(async ({ service }) => {
+  const reference = { ...target(), adapter: 'browser', writable: false };
+  const conversation = await service.createSystemDiscussion(reference);
+  await assert.rejects(service.send({ id: conversation.id, text: '解释这段内容', mode: 'read' }), /连接/);
+  assert.equal(conversation.activeTurn, undefined);
+  await service.connect(resolve('tests/fake-codex.mjs'));
+  await service.send({ id: conversation.id, text: '解释这段内容', mode: 'read' });
+  await waitTurn(service, conversation);
+  assert.equal(conversation.error, undefined);
+  assert.equal(conversation.messages.at(-1).status, 'completed');
+  assert.equal(conversation.messages.filter(item => item.role === 'user').length, 1);
+  await service.send({ id: conversation.id, text: 'INVALID_REWRITE', mode: 'read' });
+  await waitTurn(service, conversation);
+  assert.match(conversation.error, /有效的讨论回复/);
+  await service.send({ id: conversation.id, text: '请重新解释', mode: 'read' });
+  await waitTurn(service, conversation);
+  assert.equal(conversation.error, undefined);
+}));
+test('window fallback accepts no selection, refreshes images per question, and preserves history after reload', () => fixture(async ({ directory, service, bridge }) => {
+  const oldLog = process.env.FAKE_RPC_LOG;
+  process.env.FAKE_RPC_LOG = join(directory, 'rpc.jsonl');
+  const reference = { ...target('window'), app: 'Calculator', bundleId: 'com.apple.calculator', adapter: 'accessibility',
+    text: '', label: '当前窗口', writable: false, window: { id: 7, pid: 123, startedAt: 1 },
+    visual: { images: [], capturedAt: 1, bounds: { x: 1, y: 2, width: 300, height: 400 } } };
+  let captures = 0;
+  bridge.fileContext = async () => { throw new Error('窗口讨论不能读取前台 Office 文件'); };
+  bridge.visualContext = async selected => {
+    assert.deepEqual(selected.window, reference.window);
+    const path = join(directory, `window-${++captures}.png`);
+    await writeFile(path, Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jD1sAAAAASUVORK5CYII=', 'base64'));
+    return { ...selected, visual: { ...reference.visual, images: [path], text: `当前值 ${captures}`, capturedAt: captures + 1 } };
+  };
+  try {
+    await service.connect(resolve('tests/fake-codex.mjs'));
+    const opened = await bridge.visualContext(reference);
+    const conversation = await service.createSystemDiscussion(opened, true);
+    assert.equal(conversation.threadId, undefined);
+    assert.equal(conversation.messages.length, 0);
+    await service.saveSystemDraft({ id: conversation.id, text: '解释这个界面' });
+    assert.equal(captures, 1);
+    bridge.status.selection = { ...target(), window: { id: 99, pid: 999, startedAt: 9 } };
+    await service.send({ id: conversation.id, text: '解释这个界面', mode: 'write' });
+    await waitTurn(service, conversation);
+    const thread = conversation.threadId;
+    const reopened = await service.createSystemDiscussion({ ...opened, id: 'fresh-token' }, true);
+    assert.equal(reopened.id, conversation.id);
+    assert.equal(conversation.systemTarget.id, 'fresh-token');
+    await service.send({ id: conversation.id, text: '现在是什么？', mode: 'read' });
+    await waitTurn(service, conversation);
+    assert.equal(conversation.threadId, thread);
+    const requests = (await readFile(process.env.FAKE_RPC_LOG, 'utf8')).trim().split('\n').map(JSON.parse);
+    const starts = requests.filter(item => item.method === 'turn/start');
+    assert.equal(starts.length, 2);
+    for (const [i, start] of starts.entries()) {
+      const context = JSON.parse(start.params.input[0].text);
+      assert.equal(context.immutableReference.text, '');
+      assert.equal(context.immutableReference.visual.text, `当前值 ${i + 2}`);
+      assert.deepEqual(start.params.input.slice(1), [{ type: 'localImage', path: join(directory, `window-${i + 2}.png`) }]);
+      assert.equal(start.params.sandboxPolicy.type, 'readOnly');
+      assert.match(context.responseInstruction, /replacement 必须为 null/);
+    }
+    assert.notEqual((await service.createSystemDiscussion({ ...opened, window: { ...reference.window, id: 8 } }, true)).id, conversation.id);
+    const reload = new Store(directory); await reload.load();
+    const restored = reload.state.conversations.find(item => item.id === conversation.id);
+    assert.deepEqual(restored.systemTarget.window, reference.window);
+    assert.deepEqual(restored.messages.filter(item => item.role === 'user').map(item => item.images),
+      [[join(directory, 'window-2.png')], [join(directory, 'window-3.png')]]);
+    const resumed = new Service(reload, bridge);
+    try {
+      await service.close();
+      await resumed.connect(resolve('tests/fake-codex.mjs'));
+      await resumed.send({ id: restored.id, text: '恢复后继续', mode: 'read' });
+      await waitTurn(resumed, restored);
+      assert.equal(restored.threadId, thread);
+      assert.equal(restored.systemTarget.visual.text, '当前值 4');
+    } finally { await resumed.close(); }
+  } finally { if (oldLog) process.env.FAKE_RPC_LOG = oldLog; else delete process.env.FAKE_RPC_LOG; }
+}));
+test('a failed window refresh never submits stale images, and permission retry succeeds', () => fixture(async ({ directory, service, bridge }) => {
+  const path = join(directory, 'window.png'); await writeFile(path, 'fixture');
+  const selected = { ...target(), adapter: 'accessibility', text: '', writable: false,
+    window: { id: 1, pid: 2, startedAt: 3 }, visual: { images: [path], capturedAt: 1, bounds: { x: 0, y: 0, width: 20, height: 20 } } };
+  await service.connect(resolve('tests/fake-codex.mjs'));
+  const conversation = await service.createSystemDiscussion(selected);
+  bridge.visualContext = async () => { throw new Error('屏幕录制权限未授权'); };
+  await assert.rejects(service.send({ id: conversation.id, text: '解释', mode: 'read' }), /屏幕录制/);
+  assert.equal(conversation.threadId, undefined);
+  assert.equal(conversation.messages.length, 0);
+  assert.equal(conversation.activeTurn, undefined);
+  service.runtime.models[0].images = false;
+  bridge.visualContext = async () => selected;
+  await assert.rejects(service.send({ id: conversation.id, text: '解释', mode: 'read' }), /模型不支持图片/);
+  service.runtime.models[0].images = true;
+  await service.send({ id: conversation.id, text: '解释', mode: 'read' });
+  await waitTurn(service, conversation);
+  assert.equal(conversation.error, undefined);
+}));
 test('explicit application journals the original target, preserves history, and cannot apply twice', () => fixture(async ({ directory, service, store, bridge, calls }) => {
   const conversation = await service.createSystemDiscussion(target()), proposal = suggestion(conversation);
   const other = suggestion(conversation, 'other');
