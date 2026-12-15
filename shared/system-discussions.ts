@@ -18,6 +18,18 @@ export function discussionDirectory(state: State, query = '', path?: string) {
   }).sort((a, b) => discussionTime(b) - discussionTime(a));
 }
 
+export function currentSystemDiscussion(state: State) {
+  const items = discussionDirectory(state);
+  return items.find(item => item.id === state.systemView?.selectedId) ?? items[0];
+}
+
+// Office comments remain anchored to their file selection; other entries use the selected discussion.
+export function selectionDiscussion(state: State, target?: SystemSelection) {
+  return target?.file
+    ? discussionDirectory(state).find(item => sameSystemSelection(item, target))
+    : currentSystemDiscussion(state);
+}
+
 export function sameSystemSelection(item: Conversation, target: SystemSelection) {
   if (!isSystemDiscussion(item)) return false;
   const file = item.systemFile ?? item.systemTarget?.file;

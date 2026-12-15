@@ -29,16 +29,18 @@ export type ScreenshotWindow = {
 export type ScreenshotSnapshot = {
   id: string; sourceId: string; image: string; size: { width: number; height: number };
   scope: 'window' | 'region'; initialRegion?: ScreenshotFocus;
+  discussion?: { id: string; title: string };
 };
 export type ScreenshotCommit = {
   id: string; sourceId: string; region: ScreenshotFocus; focus: ScreenshotFocus[]; question: string;
+  discussionId?: string;
 };
 export type SystemSelection = {
   id: string; app: string; bundleId: string; document: string; text: string;
   adapter: 'accessibility' | 'browser' | 'word' | 'excel' | 'powerpoint' | 'screenshot';
   label: string; capturedAt: number; writable: boolean;
   url?: string;
-  page?: { text: string; capturedAt: number };
+  page?: { text: string; capturedAt: number; truncated?: boolean };
   bounds?: { x: number; y: number; width: number; height: number };
   file?: SystemFileContext;
   window?: { id: number; pid: number; startedAt: number };
@@ -65,6 +67,8 @@ export type SystemProposal = {
 export interface SystemBridge {
   status: SystemStatus;
   capture(): Promise<SystemSelection>;
+  readWindow(target?: SystemSelection): Promise<SystemSelection>;
+  captureWindow(root: string): Promise<SystemSelection>;
   visualContext(target: SystemSelection): Promise<SystemSelection>;
   apply(target: SystemSelection, replacement: string): Promise<void>;
   fileContext(target?: SystemFileContext, save?: boolean): Promise<SystemFileContext | undefined>;

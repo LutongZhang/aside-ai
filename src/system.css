@@ -54,7 +54,18 @@
 .system-questions button { padding:6px 9px; background:#f1f4ec; border-color:#e0e6d8; color:#657758; font-size:12px; }
 .system-composer small { color:#999; font-size:11px; }
 .system-working { display:flex; align-items:center; gap:8px; color:#888; font-size:12px; }
-.system-bubble { width:106px; height:38px; display:flex; align-items:center; justify-content:center; gap:6px; border-radius:19px; background:#292e28; color:#fff; border:1px solid #5c6656; font-size:12px; }
+.system-choice { height:62px; overflow:hidden; border-radius:12px; background:#292e28; color:#fff; border:1px solid #5c6656; }
+.system-choice-keys { display:block; text-align:center; font-size:10px; line-height:20px; color:#c2cabb; }
+.system-bubble { width:100%; height:38px; display:flex; overflow:hidden; font-size:12px; }
+.system-bubble button { min-width:0; flex:1; display:flex; align-items:center; justify-content:center; gap:6px; padding:0 12px; border:0; background:transparent; color:inherit; font:inherit; }
+.system-bubble button:hover:not(:disabled), .system-bubble button:focus-visible { background:#424a3e; outline:0; box-shadow:inset 0 0 0 2px #a6bd8d; }
+.system-bubble svg { flex-shrink:0; }
+.system-bubble span { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.system-bubble .bubble-new { flex:0 0 86px; padding:0 8px; border-left:1px solid #5c6656; white-space:nowrap; }
+.system-message-reference { margin:8px 0; padding:8px 10px; border:1px solid #e0e3da; border-radius:7px; font-size:12px; }
+.system-message-reference summary { cursor:pointer; color:#657758; }
+.system-message-reference small { display:block; margin-top:6px; color:#888; overflow-wrap:anywhere; }
+.system-message-reference blockquote { margin:8px 0; padding-left:10px; border-left:2px solid #abb4a5; white-space:pre-wrap; max-height:180px; overflow:auto; }
 body:has(.system-bubble) { background:transparent; }
 .system-open { display:flex; gap:8px; align-items:center; padding:10px 12px; width:100%; border:0; background:transparent; text-align:left; color:inherit; }
 .system-directory { height:100vh; display:flex; flex-direction:column; color:#35412f; background:#fafbf8; border:1px solid #d8ded3; font-size:13px; }

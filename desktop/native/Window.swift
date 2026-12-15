@@ -52,6 +52,34 @@ func readableWindow(_ window: AXUIElement) -> (String, Bool, Set<String>) {
     return (parts.joined(separator: "\n"), length > 30000, urls)
 }
 extension Assistant {
+    func readWindow(_ input: [String: Any]) throws -> [String: Any] {
+        guard let identity = input["window"] as? [String: Any], let pid = identity["pid"] as? Int,
+              let windowID = identity["id"] as? Int, let started = identity["startedAt"] as? Double,
+              let app = NSRunningApplication(processIdentifier: pid_t(pid)), !app.isTerminated,
+              app.bundleIdentifier == input["bundleId"] as? String,
+              app.bundleIdentifier != "dev.aside.desktop", pid_t(pid) != ownPID,
+              app.launchDate.map({ abs($0.timeIntervalSince1970 * 1000 - started) < 1 }) == true else {
+            try fail("缺少有效的原窗口身份或原应用已重启，请回到原窗口并用讨论快捷键继续这条讨论")
+        }
+        guard let info = (CGWindowListCopyWindowInfo(.optionIncludingWindow, CGWindowID(windowID)) as? [[String: Any]])?.first,
+              info[kCGWindowOwnerPID as String] as? Int == pid,
+              info[kCGWindowIsOnscreen as String] as? Bool == true,
+              let bounds = info[kCGWindowBounds as String] as? NSDictionary,
+              let frame = CGRect(dictionaryRepresentation: bounds) else { try fail("原窗口已关闭或最小化，请回到原窗口后重试") }
+        guard AXIsProcessTrusted() else { try fail("读取窗口文字需要辅助功能权限，请在系统设置 → 隐私与安全性 → 辅助功能中允许 Aside") }
+        let application = AXUIElementCreateApplication(pid_t(pid))
+        AXUIElementSetMessagingTimeout(application, 0.2)
+        let matches = ((attr(application, kAXWindowsAttribute) as? [AXUIElement]) ?? []).filter { axWindowBounds($0) == frame }
+        guard matches.count == 1, let ax = matches.first else { try fail("无法读取绑定窗口的文字，可调用截图工具核对画面") }
+        let (text, truncated, urls) = readableWindow(ax)
+        var result = input
+        result.removeValue(forKey: "visual")
+        result.removeValue(forKey: "url")
+        result["document"] = string(ax, kAXTitleAttribute)
+        result["page"] = ["text": text, "capturedAt": Date().timeIntervalSince1970 * 1000, "truncated": truncated]
+        if urls.count == 1 { result["url"] = urls.first }
+        return result
+    }
     func captureWindow() throws -> [String: Any] {
         trackApplication()
         guard let pid = lastExternal, let app = NSRunningApplication(processIdentifier: pid), !app.isTerminated,
@@ -74,6 +102,7 @@ extension Assistant {
               let windowID = identity["id"] as? Int, let started = identity["startedAt"] as? Double,
               let app = NSRunningApplication(processIdentifier: pid_t(pid)), !app.isTerminated,
               app.bundleIdentifier == input["bundleId"] as? String,
+              app.bundleIdentifier != "dev.aside.desktop", pid_t(pid) != ownPID,
               app.launchDate.map({ abs($0.timeIntervalSince1970 * 1000 - started) < 1 }) == true else {
             try fail("原应用已关闭或重启，请回到原窗口后打开助手")
         }
@@ -105,6 +134,9 @@ extension Assistant {
             "bounds": ["x": frame.minX, "y": frame.minY, "width": frame.width, "height": frame.height]
         ]
         var result = input
+        result.removeValue(forKey: "url")
+        result.removeValue(forKey: "page")
+        result["document"] = window.title ?? ""
         var ax = (input["id"] as? String).flatMap { targets[$0]?.window }
         if ax == nil, AXIsProcessTrusted() {
             let application = AXUIElementCreateApplication(pid_t(pid))
@@ -118,7 +150,7 @@ extension Assistant {
             let (text, truncated, urls) = readableWindow(ax)
             if !text.isEmpty { visual["text"] = text }
             if truncated { visual["truncated"] = true }
-            if result["url"] == nil, urls.count == 1 { result["url"] = urls.first }
+            if urls.count == 1 { result["url"] = urls.first }
             // Only an actual AX document URL is a file identity; window titles are never paths.
             if let url = URL(string: string(ax, kAXDocumentAttribute)), url.isFileURL,
                FileManager.default.fileExists(atPath: url.path) { visual["filePath"] = url.path }

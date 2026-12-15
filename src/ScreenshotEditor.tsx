@@ -9,6 +9,7 @@ export function ScreenshotEditor() {
   const [mode, setMode] = useState<'select' | 'focus'>('select');
   const [drawing, setDrawing] = useState<ScreenshotFocus>();
   const [question, setQuestion] = useState('');
+  const [discussionId, setDiscussionId] = useState<string>();
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const [position, setPosition] = useState({ left: 12, top: 12 });
@@ -20,7 +21,7 @@ export function ScreenshotEditor() {
     let live = true;
     window.aside!.screenshotSnapshot().then(value => {
       if (!live) return;
-      setSnapshot(value); setRegion(value.initialRegion);
+      setSnapshot(value); setRegion(value.initialRegion); setDiscussionId(value.discussion?.id);
     }).catch(error => { if (live) setError(error.message); });
     return () => { live = false; };
   }, []);
@@ -31,7 +32,7 @@ export function ScreenshotEditor() {
   const submit = async () => {
     if (!snapshot || !region || drag.current || locked.current) return;
     locked.current = true; setBusy(true); setError('');
-    try { await window.aside!.screenshotCommit({ id: snapshot.id, sourceId: snapshot.sourceId, region, focus, question }); }
+    try { await window.aside!.screenshotCommit({ id: snapshot.id, sourceId: snapshot.sourceId, region, focus, question, discussionId }); }
     catch (error: any) { setError(error.message.replace(/^Error invoking remote method '[^']+': (?:Error: )?/, '')); locked.current = false; setBusy(false); }
   };
   useEffect(() => {
@@ -129,6 +130,11 @@ export function ScreenshotEditor() {
         <button disabled={busy} onClick={() => void cancel()}>取消</button>
         <button className="capture-send" disabled={busy || !!drawing} onClick={() => void submit()}>{busy ? '正在发送…' : '发送到 AI 助手'}</button>
       </div>
+      {snapshot?.discussion && <select className="capture-discussion" aria-label="截图讨论" disabled={busy}
+        value={discussionId ?? ''} onChange={event => setDiscussionId(event.target.value || undefined)}>
+        <option value={snapshot.discussion.id}>继续：{snapshot.discussion.title}</option>
+        <option value="">＋ 新讨论</option>
+      </select>}
       <textarea rows={2} disabled={busy} aria-label="截图问题" placeholder="可以附一句问题；留空则到助手里再问" value={question} onChange={event => setQuestion(event.target.value)} />
       <div className="capture-caption">{focus.length ? `${focus.length} 个重点 · ` : ''}{mode === 'focus' ? '在截图内拖动红框标出重点' : '点击「红框」标重点，或直接发送'}<span>⌘ Enter 发送</span></div>
       {error && <p className="capture-error" role="alert">{error} · 可重试发送</p>}

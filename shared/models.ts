@@ -21,6 +21,7 @@ export type Message = {
   version: number; replaces?: string; images?: string[];
   revision?: Revision; rewriteRequest?: boolean; rewrite?: RewriteProposal; documentProposal?: DocumentProposal; systemProposal?: SystemProposal;
   fileEdit?: SystemFileEdit;
+  systemTarget?: SystemSelection; systemFile?: SystemFileContext;
   screenshot?: { capturedAt: number; focus: ScreenshotFocus[] };
 };
 export type Tool = {
@@ -91,15 +92,16 @@ export type DesktopAPI = {
   systemRecordShortcut(enabled: boolean): Promise<void>;
   systemPermission(): Promise<SystemStatus>;
   systemRefresh(): Promise<SystemStatus>;
-  systemCapture(): Promise<Conversation>;
-  systemScreenshot(): Promise<Conversation | null>;
+  systemCapture(): Promise<void>;
+  systemScreenshot(input?: { discussionId?: string }): Promise<Conversation | null>;
   screenshotSnapshot(): Promise<ScreenshotSnapshot>;
   screenshotCommit(input: ScreenshotCommit): Promise<void>;
   screenshotCancel(): Promise<void>;
   systemFocus(input: { id: string; focus: ScreenshotFocus[] }): Promise<void>;
-  systemImage(id: string): Promise<string>;
+  systemImage(input: { id: string; messageId?: string }): Promise<string>;
   systemCreate(): Promise<Conversation>;
-  systemDiscuss(id: string): Promise<Conversation>;
+  systemDiscuss(input: { selectionId: string; discussionId?: string }): Promise<Conversation>;
+  systemChoiceHide(): Promise<void>;
   systemShow(id?: string): Promise<void>;
   systemHide(): Promise<void>;
   systemDraft(input: { id: string; text: string }): Promise<void>;

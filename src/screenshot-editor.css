@@ -19,3 +19,4 @@
 .capture-caption{display:flex;justify-content:space-between;gap:8px;margin:8px 3px 1px;color:#b7bfcc;font-size:11px}
 .capture-caption span{color:#98a2b3}
 .capture-error{font-size:12px;line-height:1.6;color:#ffb0a6;margin:8px 3px 2px}
+.capture-discussion{width:100%;margin-top:7px;padding:7px 10px;border:1px solid #ffffff26;border-radius:6px;background:#24272d;color:#f5f7fb;font:inherit}

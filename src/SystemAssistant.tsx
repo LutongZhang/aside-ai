@@ -3,10 +3,12 @@ import type { Conversation, Message, Snapshot } from '../shared/models';
 import { blocks } from './blocks';
 import { Icon } from './Icon';
 import { RequestCard } from './RequestCard';
-import { discussionDirectory, discussionTitle } from '../shared/system-discussions';
+import { discussionDirectory, discussionTitle, selectionDiscussion } from '../shared/system-discussions';
 import { ShortcutSettings } from './ShortcutSettings';
 import { shortcutLabel, shortcutValues } from '../shared/shortcuts';
 import { ScreenshotPreview } from './ScreenshotPreview';
+import { AnnotatedText } from './AnnotatedText';
+import { linkTarget } from './links';
 import './system.css';
 
 const api = window.aside;
@@ -59,6 +61,18 @@ export function SystemAssistant() {
     ? ['解释这个界面', '这个报错是什么意思？', '接下来怎么做？', '总结当前内容']
     : ['这是谁？', '解释这段内容', '总结重点', '补充背景'];
   const act = async (work: () => Promise<unknown>) => { try { await work(); } catch (error: any) { setNotice(error.message); } };
+  const openLink = (workspaceId: string, href: string) => {
+    if (!api) { setNotice('请在 Aside 桌面 App 中打开链接'); return; }
+    const target = linkTarget(href);
+    if (!target) return;
+    void act(async () => {
+      if (target.kind === 'web') await api.openExternal(target.value);
+      else {
+        const saved = await api.saveFile(workspaceId, target.value);
+        if (saved) setNotice(`已保存到 ${saved}`);
+      }
+    });
+  };
   const saveDraft = async (id: string, text: string) => {
     localDrafts.current[id] = text;
     setDrafts(current => ({ ...current, [id]: text }));
@@ -105,7 +119,7 @@ export function SystemAssistant() {
     };
     const off = api.subscribe(event => {
       if (event.type === 'snapshot') receive(event.snapshot);
-      if (event.type === 'system-discussion') setSelected(event.id);
+      if (event.type === 'system-discussion') { setSelected(event.id); composer.current?.focus(); }
       if (event.type === 'notice') setNotice(event.text);
       if (event.type === 'shortcut-settings') setSettings(true);
     });
@@ -130,7 +144,7 @@ export function SystemAssistant() {
     const id = conversation?.id;
     if (!api || !visual || !id) return;
     let active = true;
-    void api.systemImage(id).then(src => { if (active) setPreview({ id, src }); },
+    void api.systemImage({ id }).then(src => { if (active) setPreview({ id, src }); },
       error => { if (active) setPreview({ id, error: error.message }); });
     return () => { active = false; };
   }, [conversation?.id, visual?.images[0]]);
@@ -148,7 +162,7 @@ export function SystemAssistant() {
       <button title={`截图（${shortcutLabel(shortcuts.screenshot)}）：默认截取原窗口，可标红框或重选区域`} aria-label="截图" disabled={!api || capturing || sending || annotating} onClick={async () => {
         if (!api || capturing) return;
         setCapturing(true); setNotice('');
-        try { const created = await api.systemScreenshot(); if (created) { setSelected(created.id); composer.current?.focus(); } }
+        try { const created = await api.systemScreenshot({ discussionId: conversation?.id }); if (created) { setSelected(created.id); composer.current?.focus(); } }
         catch (error: any) { setNotice(error.message); }
         finally { setCapturing(false); }
       }}><Icon name="capture" size={16} />截图</button>
@@ -168,10 +182,11 @@ export function SystemAssistant() {
       clearTimeout(scrollTimer.current);
       scrollTimer.current = setTimeout(() => { void act(() => savePosition(id)); }, 250);
     }}>
-      {!status?.enabled && !region && <section className="system-onboarding"><h2>在你工作的地方，讨论。</h2><p>直接在下方提问，或点击「截图」保留原窗口完整画面，按需标红框或重选区域后提问。启用系统助手后，Codex 会读取当前 Office 文件和选区，按你的要求直接编辑文档。</p><button className="primary" disabled={!api} onClick={() => api && void act(() => api.systemEnable(true))}>启用系统助手</button></section>}
+      {!status?.enabled && !region && <section className="system-onboarding"><h2>在你工作的地方，讨论。</h2><p>直接在下方提问；或启用系统助手，在原应用划选后按 {shortcutLabel(shortcuts.assistant)}，用方向键选择讨论、Enter 确认。按 {shortcutLabel(shortcuts.screenshot)} 截图，可标红框后提问。Codex 会读取当前 Office 文件和选区，按你的要求直接编辑文档。</p><button className="primary" disabled={!api} onClick={() => api && void act(() => api.systemEnable(true))}>启用系统助手</button></section>}
       {status?.enabled && !status.trusted && !conversation?.systemFile && !visual && <section className="system-onboarding"><h2>在原应用中使用助手</h2><p>Office 通过自动化权限读取完整文件和当前选区。其他文字应用需要辅助功能权限；读不到选文时，可通过屏幕录制权限提供原窗口截图。</p><button className="primary" onClick={() => api && void act(() => api.systemPermission())}>打开权限设置</button><button onClick={() => api && void act(() => api.systemRefresh())}>已授权，重新检查</button></section>}
       {status?.enabled && status.trusted && !conversation && <section className="system-onboarding"><h2>直接提问，或在原文旁讨论。</h2><p>在原应用中按 <kbd>{shortcutLabel(shortcuts.assistant)}</kbd> 打开助手。网页选文提供正文；其他软件提供原窗口截图和可读文字，没有选文也可以提问。输入问题，或点选下方的问题再编辑，发送后开始回答。</p><p>Word、Excel、PPT 支持完整文件上下文和直接编辑；Excel 可选择空单元格、多区域或整行整列。</p></section>}
-      {conversation?.systemFile ? <section className="system-reference"><div><strong>{conversation.systemFile.app}</strong><span>{conversation.systemFile.selection.label}</span></div><small title={conversation.systemFile.path}>{conversation.systemFile.path}</small>{conversation.systemFile.selection.text && <blockquote>{conversation.systemFile.selection.text}</blockquote>}<div className="system-reference-footer"><small>完整文件上下文 · 直接编辑</small><button onClick={() => api && void act(() => api.systemReturn(conversation.id))}>回到原文 <Icon name="locate" size={13} /></button></div></section> : conversation?.systemTarget && <section className="system-reference">
+      {conversation?.systemFile ? <section className="system-reference"><small>本轮引用</small><div><strong>{conversation.systemFile.app}</strong><span>{conversation.systemFile.selection.label}</span></div><small title={conversation.systemFile.path}>{conversation.systemFile.path}</small>{conversation.systemFile.selection.text && <blockquote>{conversation.systemFile.selection.text}</blockquote>}<div className="system-reference-footer"><small>完整文件上下文 · 直接编辑</small><button onClick={() => api && void act(() => api.systemReturn(conversation.id))}>回到原文 <Icon name="locate" size={13} /></button></div></section> : conversation?.systemTarget && <section className="system-reference">
+        <small>本轮引用</small>
         <div><strong>{conversation.systemTarget.app}</strong><span>{conversation.systemTarget.label}</span></div>
         <small title={conversation.systemTarget.document}>{conversation.systemTarget.document}</small>
         {conversation.systemTarget.url && <small title={conversation.systemTarget.url}>{conversation.systemTarget.url}</small>}
@@ -186,8 +201,11 @@ export function SystemAssistant() {
       </section>}
       {conversation?.messages.map(message => <article className={`system-message ${message.role}`} key={message.id}>
         <div className="system-message-label">{message.role === 'user' ? '你' : 'Aside'}{message.status === 'failed' || message.status === 'interrupted' ? ' · 未完成' : ''}</div>
+        {message.role === 'user' && <MessageReference conversation={conversation} message={message} />}
         {message.role === 'user' && message.screenshot && <small className="system-message-focus">{message.screenshot.focus.length ? `本轮关注 ${message.screenshot.focus.length} 个红框` : '本轮讨论完整截图'}</small>}
-        {message.role === 'user' ? <p>{message.text}</p> : blocks(message.text, message.id).map(block => <p className={block.kind} key={block.id}>{block.text}</p>)}
+        {message.role === 'user' ? <p>{message.text}</p> : blocks(message.text, message.id).map(block => <p className={block.kind} key={block.id}>
+          <AnnotatedText block={block} threads={[]} activeId={null} onOpen={() => {}} onLink={href => openLink(conversation.workspaceId, href)} />
+        </p>)}
         <SystemProposalCard conversation={conversation} message={message} onError={setNotice} />
         {message.fileEdit && <small className={message.fileEdit.error ? 'system-error' : 'system-file-result'}>{message.fileEdit.error ?? (message.fileEdit.changed
           ? ({ inPlace: '已修改文件 · 原窗口已同步', reopened: '已修改文件 · Office 已重新打开', closed: '已修改文件 · 原窗口已关闭' })[message.fileEdit.method!] ?? '已修改文件 · Office 已同步'
@@ -233,18 +251,75 @@ export function SystemBubble() {
   const [snapshot, setSnapshot] = useState<Snapshot>();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const choices = useRef<HTMLDivElement>(null);
   useEffect(() => {
     if (!api) return;
     void api.snapshot().then(setSnapshot);
     return api.subscribe(event => { if (event.type === 'snapshot') setSnapshot(event.snapshot); });
   }, []);
+  const current = snapshot && selectionDiscussion(snapshot.state, snapshot.system?.selection);
   useEffect(() => { setError(''); }, [snapshot?.system?.selection?.id]);
-  return <button className="system-bubble" title={error || undefined} disabled={busy || !snapshot?.system?.selection} onClick={async () => {
+  useLayoutEffect(() => {
+    (choices.current?.querySelector<HTMLButtonElement>('button:not(:disabled)') ?? choices.current)?.focus();
+  }, [snapshot?.system?.selection?.id, current?.id, !!current?.activeTurn]);
+  const open = async (discussionId?: string) => {
     const id = snapshot?.system?.selection?.id;
     if (!id || !api || busy) return;
     setBusy(true); setError('');
-    try { await api.systemDiscuss(id); }
+    try { await api.systemDiscuss({ selectionId: id, discussionId }); }
     catch (error: any) { setError(error.message); }
     finally { setBusy(false); }
-  }}><Icon name="chat" size={14} /> {busy ? '打开中…' : '问 Aside'}</button>;
+  };
+  return <div className="system-choice" ref={choices} tabIndex={-1} onKeyDown={event => {
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      if (api) void api.systemChoiceHide().catch(error => setError(error.message));
+    } else if (['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(event.key)) {
+      event.preventDefault();
+      const buttons = [...event.currentTarget.querySelectorAll<HTMLButtonElement>('button:not(:disabled)')];
+      const index = buttons.findIndex(button => button === document.activeElement);
+      const step = event.key === 'ArrowLeft' || event.key === 'ArrowUp' ? -1 : 1;
+      buttons[(index + step + buttons.length) % buttons.length]?.focus();
+    }
+  }}>
+  <div className="system-bubble" role="group" aria-label="选区讨论">
+    {current ? <>
+      <button className="bubble-continue" title={error || `继续：${discussionTitle(current)}`}
+        disabled={busy || !!current.activeTurn} onClick={() => void open(current.id)}>
+        <Icon name="chat" size={14} /><span>{busy ? '打开中…' : `继续：${discussionTitle(current)}`}</span>
+      </button>
+      <button className="bubble-new" title="新讨论" disabled={busy} onClick={() => void open()}><Icon name="plus" size={13} />新讨论</button>
+    </> : <button title={error || undefined} disabled={busy || !snapshot?.system?.selection} onClick={() => void open()}>
+      <Icon name="chat" size={14} />{busy ? '打开中…' : '开始讨论'}
+    </button>}
+  </div>
+  <small className="system-choice-keys">← → 选择 · Enter 确认 · Esc 取消</small>
+  </div>;
+}
+
+function MessageReference({ conversation, message }: { conversation: Conversation; message: Message }) {
+  const [open, setOpen] = useState(false);
+  const [preview, setPreview] = useState<{ src?: string; error?: string }>();
+  const target = message.systemTarget, file = message.systemFile;
+  const visual = target?.visual;
+  const hasImage = !!visual || !!message.screenshot;
+  useEffect(() => {
+    if (!api || !open || !hasImage || preview) return;
+    let active = true;
+    void api.systemImage({ id: conversation.id, messageId: message.id }).then(
+      src => { if (active) setPreview({ src }); },
+      error => { if (active) setPreview({ error: error.message }); });
+    return () => { active = false; };
+  }, [open, hasImage, conversation.id, message.id, preview]);
+  if (!target && !file && !hasImage) return null;
+  return <details className="system-message-reference" onToggle={event => setOpen(event.currentTarget.open)}>
+    <summary>本轮引用 · {file?.app ?? target?.app ?? '截图'} · {file?.selection.label ?? target?.label ?? '查看截图'}</summary>
+    {open && <>
+      <small>{file?.path ?? target?.document}</small>
+      {target?.url && <small>{target.url}</small>}
+      {(file?.selection.text || target?.text) && <blockquote>{file?.selection.text || target?.text}</blockquote>}
+      {hasImage && (preview?.src ? <img className="system-screenshot" src={preview.src} alt="本轮截图" /> : <small>{preview?.error ?? '正在读取截图…'}</small>)}
+      {visual && <small>截图时间：{new Date(visual.capturedAt).toLocaleString()}</small>}
+    </>}
+  </details>;
 }

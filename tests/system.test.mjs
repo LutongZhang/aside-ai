@@ -9,7 +9,7 @@ const require = createRequire(import.meta.url);
 const XLSX = require('xlsx');
 const { Store } = require('../dist-desktop/desktop/store.cjs');
 const { Service } = require('../dist-desktop/desktop/service.cjs');
-const { discussionDirectory, discussionStatus, discussionTitle } = await import('../dist-desktop/shared/system-discussions.js');
+const { discussionDirectory, discussionStatus, discussionTitle, selectionDiscussion } = await import('../dist-desktop/shared/system-discussions.js');
 const target = (id = 'target-1') => ({ id, app: 'Word', bundleId: 'com.microsoft.Word', document: 'fixture.docx', text: '原文', adapter: 'word', label: '正文', capturedAt: 1, writable: true });
 async function fixture(work) {
   const directory = await mkdtemp(join(tmpdir(), 'aside-system-'));
@@ -49,6 +49,7 @@ test('assistant accepts questions without native selection or permissions and pe
     const thread = requests.find(item => item.method === 'thread/start');
     assert.equal(thread.params.sandbox, undefined);
     assert.equal(thread.params.config, undefined);
+    assert.deepEqual(thread.params.dynamicTools.map(tool => tool.name), ['aside_read_window', 'aside_screenshot_window']);
     assert.equal(start.params.outputSchema, undefined);
     const reload = new Store(directory); await reload.load();
     assert.equal(reload.state.conversations.find(item => item.id === conversation.id).systemAssistant, true);
@@ -58,7 +59,7 @@ test('assistant accepts questions without native selection or permissions and pe
     await assert.rejects(service.saveSystemDraft({ id: ordinary.id, text: '不属于助手' }), /草稿无效/);
   } finally { if (oldLog) process.env.FAKE_RPC_LOG = oldLog; else delete process.env.FAKE_RPC_LOG; }
 }));
-test('system discussions freeze references, isolate threads, and force model execution to read-only', () => fixture(async ({ directory, service, bridge }) => {
+test('system discussions freeze references and isolate threads while inheriting Codex permissions', () => fixture(async ({ directory, service, bridge }) => {
   const oldLog = process.env.FAKE_RPC_LOG;
   process.env.FAKE_RPC_LOG = join(directory, 'rpc.jsonl');
   try {
@@ -77,13 +78,14 @@ test('system discussions freeze references, isolate threads, and force model exe
     const starts = requests.filter(item => item.method === 'turn/start');
     assert.equal(starts.length, 2);
     for (const request of starts) {
-      assert.equal(request.params.sandboxPolicy.type, 'readOnly');
+      assert.equal(request.params.sandboxPolicy, undefined);
+      assert.equal(request.params.approvalPolicy, undefined);
       assert.ok(request.params.outputSchema);
       assert.equal(JSON.parse(request.params.input[0].text).immutableReference.text, '原文');
     }
   } finally { if (oldLog) process.env.FAKE_RPC_LOG = oldLog; else delete process.env.FAKE_RPC_LOG; }
 }));
-test('browser opening waits for a question, refreshes page context, and follows up without Office capture', () => fixture(async ({ directory, service, bridge, calls }) => {
+test('browser opening waits for a question and explicitly continues the chosen discussion without Office capture', () => fixture(async ({ directory, service, bridge, calls }) => {
   const oldLog = process.env.FAKE_RPC_LOG;
   process.env.FAKE_RPC_LOG = join(directory, 'rpc.jsonl');
   const reference = { id: 'browser', app: 'Chrome', bundleId: 'com.google.Chrome', adapter: 'browser',
@@ -93,7 +95,8 @@ test('browser opening waits for a question, refreshes page context, and follows 
   try {
     await service.connect(resolve('tests/fake-codex.mjs'));
     const page = { text: `${reference.text}\n验收：先保证选区读取和追问。`, capturedAt: 2 };
-    const captures = await Promise.all([reference, { ...reference, id: 'new-token', page }].map(item => service.createSystemDiscussion(item, true)));
+    const first = await service.createSystemDiscussion(reference);
+    const captures = [first, await service.createSystemDiscussion({ ...reference, id: 'new-token', page }, first.id)];
     assert.equal(captures[0].id, captures[1].id);
     const conversation = captures[0];
     assert.equal(conversation.messages.length, 0);
@@ -108,7 +111,7 @@ test('browser opening waits for a question, refreshes page context, and follows 
     assert.equal(conversation.messages.filter(item => item.role === 'user').length, 1);
     assert.equal(conversation.messages.at(-1).systemProposal, undefined);
     const updated = { text: `${page.text}\n补充：保留完整网页上下文。`, capturedAt: 3 };
-    const reopened = await service.createSystemDiscussion({ ...reference, page: updated }, true);
+    const reopened = await service.createSystemDiscussion({ ...reference, page: updated }, conversation.id);
     assert.equal(reopened.id, conversation.id);
     assert.equal(conversation.messages.length, 2);
     const thread = conversation.threadId;
@@ -121,7 +124,7 @@ test('browser opening waits for a question, refreshes page context, and follows 
     const starts = requests.filter(item => item.method === 'turn/start');
     assert.equal(starts.length, 2);
     for (const [index, start] of starts.entries()) {
-      assert.equal(start.params.sandboxPolicy.type, 'readOnly');
+      assert.equal(start.params.sandboxPolicy, undefined);
       const input = JSON.parse(start.params.input[0].text);
       assert.equal(input.immutableReference.text, reference.text);
       assert.equal(input.immutableReference.url, reference.url);
@@ -130,8 +133,8 @@ test('browser opening waits for a question, refreshes page context, and follows 
       assert.match(input.responseInstruction, /网页搜索工具/);
     }
     const threads = requests.filter(item => item.method === 'thread/start' || item.method === 'thread/resume');
-    assert.equal(threads[0].params.config.web_search, 'live');
-    const otherPage = await service.createSystemDiscussion({ ...reference, id: 'other-page', url: 'https://example.com/other' }, true);
+    assert.equal(threads[0].params.config, undefined);
+    const otherPage = await service.createSystemDiscussion({ ...reference, id: 'other-page', url: 'https://example.com/other' });
     assert.notEqual(otherPage.id, conversation.id);
     const reload = new Store(directory); await reload.load();
     assert.equal(reload.state.conversations.find(item => item.id === conversation.id).systemTarget.text, reference.text);
@@ -156,6 +159,64 @@ test('browser questions can retry after a failed connection or invalid reply', (
   await waitTurn(service, conversation);
   assert.equal(conversation.error, undefined);
 }));
+test('different webpage selections keep per-turn references and the same thread; explicit new starts separately', () => fixture(async ({ directory, service, store }) => {
+  const oldLog = process.env.FAKE_RPC_LOG;
+  process.env.FAKE_RPC_LOG = join(directory, 'choice-rpc.jsonl');
+  const a = { ...target('a'), app: 'Chrome', adapter: 'browser', writable: false, text: '第一段内容',
+    url: 'https://example.com/a', page: { text: '第一篇网页正文', capturedAt: 1 } };
+  const b = { ...a, id: 'b', text: '第二段内容', url: 'https://example.com/b', page: { text: '第二篇网页正文', capturedAt: 2 } };
+  let resumed;
+  try {
+    await service.connect(resolve('tests/fake-codex.mjs'));
+    const item = await service.createSystemDiscussion(a);
+    await service.saveSystemView({ selectedId: item.id });
+    assert.equal(selectionDiscussion(store.state, b).id, item.id);
+    await service.send({ id: item.id, text: '解释第一段' }); await waitTurn(service, item);
+    const thread = item.threadId, oldMessages = structuredClone(item.messages);
+    const same = await service.createSystemDiscussion(b, item.id);
+    assert.equal(same.id, item.id); assert.equal(same.threadId, thread);
+    assert.deepEqual(same.messages, oldMessages);
+    assert.equal(same.systemTarget.text, b.text);
+    assert.equal(same.activeTurn, undefined);
+    await service.send({ id: item.id, text: '比较这两段' }); await waitTurn(service, item);
+    const fresh = await service.createSystemDiscussion(b);
+    assert.notEqual(fresh.id, item.id); assert.equal(fresh.threadId, undefined); assert.deepEqual(fresh.messages, []);
+    await service.send({ id: fresh.id, text: '独立解释第二段' }); await waitTurn(service, fresh);
+    assert.notEqual(fresh.threadId, thread);
+    assert.deepEqual(item.messages.filter(message => message.role === 'user').map(message => message.systemTarget), [a, b]);
+    await service.close();
+    const reload = new Store(directory); await reload.load();
+    resumed = new Service(reload); await resumed.connect(resolve('tests/fake-codex.mjs'));
+    const restored = reload.state.conversations.find(value => value.id === item.id);
+    await resumed.send({ id: item.id, text: '继续第二段' }); await waitTurn(resumed, restored);
+    assert.equal(restored.threadId, thread);
+    assert.deepEqual(restored.messages.filter(message => message.role === 'user').map(message => message.systemTarget), [a, b, b]);
+    const turns = (await readFile(process.env.FAKE_RPC_LOG, 'utf8')).trim().split('\n').map(JSON.parse).filter(value => value.method === 'turn/start');
+    assert.deepEqual(turns.map(value => JSON.parse(value.params.input[0].text).immutableReference.text), [a.text, b.text, b.text, b.text]);
+  } finally {
+    await resumed?.close();
+    if (oldLog) process.env.FAKE_RPC_LOG = oldLog; else delete process.env.FAKE_RPC_LOG;
+  }
+}));
+test('explicit continuation never creates a replacement on missing, busy or failed-save targets', () => fixture(async ({ service, store }) => {
+  const a = { ...target(), adapter: 'browser', writable: false };
+  const item = await service.createSystemDiscussion(a);
+  const b = { ...a, id: 'new', text: '新选文' }, count = store.state.conversations.length;
+  await assert.rejects(service.createSystemDiscussion(b, 'deleted'), /找不到会话/);
+  item.activeTurn = 'running';
+  await assert.rejects(service.createSystemDiscussion(b, item.id), /等待/);
+  item.activeTurn = undefined;
+  const save = store.save.bind(store);
+  store.save = async () => { throw new Error('disk failed'); };
+  await assert.rejects(service.createSystemDiscussion(b, item.id), /disk failed/);
+  assert.deepEqual(item.systemTarget, a);
+  await assert.rejects(service.createSystemDiscussion(b), /disk failed/);
+  assert.equal(store.state.conversations.length, count);
+  store.save = save;
+  assert.equal((await service.createSystemDiscussion(b, item.id)).id, item.id);
+  assert.equal(item.messages.length, 0);
+  assert.equal(store.state.conversations.length, count);
+}));
 test('window fallback accepts no selection, refreshes images per question, and preserves history after reload', () => fixture(async ({ directory, service, bridge }) => {
   const oldLog = process.env.FAKE_RPC_LOG;
   process.env.FAKE_RPC_LOG = join(directory, 'rpc.jsonl');
@@ -173,7 +234,7 @@ test('window fallback accepts no selection, refreshes images per question, and p
   try {
     await service.connect(resolve('tests/fake-codex.mjs'));
     const opened = await bridge.visualContext(reference);
-    const conversation = await service.createSystemDiscussion(opened, true);
+    const conversation = await service.createSystemDiscussion(opened);
     assert.equal(conversation.threadId, undefined);
     assert.equal(conversation.messages.length, 0);
     await service.saveSystemDraft({ id: conversation.id, text: '解释这个界面' });
@@ -182,7 +243,7 @@ test('window fallback accepts no selection, refreshes images per question, and p
     await service.send({ id: conversation.id, text: '解释这个界面' });
     await waitTurn(service, conversation);
     const thread = conversation.threadId;
-    const reopened = await service.createSystemDiscussion({ ...opened, id: 'fresh-token' }, true);
+    const reopened = await service.createSystemDiscussion({ ...opened, id: 'fresh-token' }, conversation.id);
     assert.equal(reopened.id, conversation.id);
     assert.equal(conversation.systemTarget.id, 'fresh-token');
     await service.send({ id: conversation.id, text: '现在是什么？' });
@@ -196,10 +257,10 @@ test('window fallback accepts no selection, refreshes images per question, and p
       assert.equal(context.immutableReference.text, '');
       assert.equal(context.immutableReference.visual.text, `当前值 ${i + 2}`);
       assert.deepEqual(start.params.input.slice(1), [{ type: 'localImage', path: join(directory, `window-${i + 2}.png`) }]);
-      assert.equal(start.params.sandboxPolicy.type, 'readOnly');
+      assert.equal(start.params.sandboxPolicy, undefined);
       assert.match(context.responseInstruction, /replacement 必须为 null/);
     }
-    assert.notEqual((await service.createSystemDiscussion({ ...opened, window: { ...reference.window, id: 8 } }, true)).id, conversation.id);
+    assert.notEqual((await service.createSystemDiscussion({ ...opened, window: { ...reference.window, id: 8 } })).id, conversation.id);
     const reload = new Store(directory); await reload.load();
     const restored = reload.state.conversations.find(item => item.id === conversation.id);
     assert.deepEqual(restored.systemTarget.window, reference.window);
@@ -349,11 +410,10 @@ test('ordinary assistant detects the whole workbook and directly edits an empty 
   const requests = (await readFile(join(directory, 'rpc.jsonl'), 'utf8')).trim().split('\n').map(JSON.parse);
   const turn = requests.find(item => item.method === 'turn/start');
   assert.equal(turn.params.outputSchema, undefined);
-  assert.equal(turn.params.sandboxPolicy.type, 'workspaceWrite');
-  assert.equal(turn.params.sandboxPolicy.writableRoots[0], await realpath(directory));
-  assert.equal(turn.params.sandboxPolicy.writableRoots.length, 2);
+  assert.equal(turn.params.sandboxPolicy, undefined);
+  assert.equal(turn.params.approvalPolicy, undefined);
   const context = JSON.parse(turn.params.input[0].text);
-  assert.equal(context.scratchDirectory, turn.params.sandboxPolicy.writableRoots[1]);
+  assert.ok((await realpath(context.scratchDirectory)).startsWith(await realpath(directory)));
   assert.deepEqual(context.document.selection.ranges, ['$G$2']);
   assert.equal(context.document.path, file.path);
   assert.match(conversation.messages.at(-1).text, /其他列的数据与公式/);
@@ -390,13 +450,15 @@ test('a restored discussion keeps its original document and resumes after return
   assert.equal(requests.filter(item => item.method === 'turn/start').length, 2);
   assert.equal(JSON.parse(requests.filter(item => item.method === 'turn/start').at(-1).params.input[0].text).document.path, original.path);
 }));
-test('directory searches topics and files, sorts activity, and reuses only matching captures', () => fixture(async ({ service, store }) => {
+test('directory searches topics and files; the Office entry chooses matching captures explicitly', () => fixture(async ({ service, store }) => {
   const file = fileContext('/tmp/report.xlsx'), selection = { ...target(), text: '', file };
   const first = await service.createSystemDiscussion(selection);
   await service.saveSystemDraft({ id: first.id, text: '继续追问' });
   first.messages.push({ id: 'question', role: 'user', text: '单位改成 GB', createdAt: Date.now() + 100, status: 'completed' });
-  const second = await service.createSystemDiscussion({ ...selection, id: 'new-token', file: { ...file, selection: { ...file.selection, ranges: ['$G$3'] } } }, true);
-  const reused = await service.createSystemDiscussion({ ...selection, id: 'different-token', file: { ...file, capturedAt: 999 } }, true);
+  const other = { ...selection, id: 'new-token', file: { ...file, selection: { ...file.selection, ranges: ['$G$3'] } } };
+  const second = await service.createSystemDiscussion(other, selectionDiscussion(store.state, other)?.id);
+  const fresh = { ...selection, id: 'different-token', file: { ...file, capturedAt: 999 } };
+  const reused = await service.createSystemDiscussion(fresh, selectionDiscussion(store.state, fresh)?.id);
   assert.equal(reused.id, first.id);
   assert.notEqual(second.id, first.id);
   assert.equal(store.state.systemDrafts[first.id], '继续追问');

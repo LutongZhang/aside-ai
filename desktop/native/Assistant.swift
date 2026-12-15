@@ -203,7 +203,7 @@ final class Assistant {
         if office, let webArea, let text = webpageText(webArea) {
             info["page"] = ["text": text, "capturedAt": info["capturedAt"]!]
         }
-        if info["page"] == nil && office {
+        if office {
             info["window"] = try windowIdentity(app, window)
         }
         // Keep all discussion targets until quit; active discussions must not be evicted by monitoring.
@@ -304,6 +304,9 @@ final class Assistant {
                 let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
                 result = ["trusted": AXIsProcessTrustedWithOptions(options)]
             case "capture": result = try capture()
+            case "readWindow":
+                ownPID = pid_t(params["pid"] as? Int ?? 0)
+                result = try readWindow(params["target"] as? [String: Any] ?? captureWindow())
             case "captureWindow":
                 ownPID = pid_t(params["pid"] as? Int ?? 0)
                 guard let directory = params["directory"] as? String else { try fail("窗口参数无效") }
@@ -337,7 +340,7 @@ final class Assistant {
                     target.info["page"] = ["text": text, "capturedAt": Date().timeIntervalSince1970 * 1000]
                     targets[token] = target
                 }
-                if target.info["page"] == nil && target.info["file"] == nil && target.info["window"] == nil {
+                if target.info["file"] == nil && target.info["window"] == nil {
                     guard let app = NSRunningApplication(processIdentifier: target.pid), !app.isTerminated else { try fail("原应用已关闭") }
                     target.info["window"] = try windowIdentity(app, target.window)
                     targets[token] = target

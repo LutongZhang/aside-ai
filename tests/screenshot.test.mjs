@@ -18,6 +18,51 @@ const reference = path => ({
 });
 const waitTurn = async (service, item) => { while (item.activeTurn) await once(service, 'event'); };
 
+test('screenshots A and B continue one discussion with immutable per-turn images and survive restart', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'aside-screenshot-choice-')), log = join(directory, 'rpc.jsonl');
+  const oldLog = process.env.FAKE_RPC_LOG; process.env.FAKE_RPC_LOG = log;
+  const pathA = join(directory, 'a.png'), pathB = join(directory, 'b.png');
+  await writeFile(pathA, png);
+  const other = new PNG({ width: 2, height: 2 }); other.data.fill(255);
+  await writeFile(pathB, PNG.sync.write(other));
+  const a = reference(pathA), b = { ...reference(pathB), id: 'b', capturedAt: 2,
+    visual: { capturedAt: 2, images: [pathB], size: { width: 2, height: 2 }, focus: [{ x: 0, y: 0, width: 1, height: 1 }] } };
+  const store = new Store(directory); await store.load();
+  const service = new Service(store);
+  let resumed;
+  try {
+    await service.connect(resolve('tests/fake-codex.mjs'));
+    const item = await service.submitScreenshot(a, '');
+    assert.equal(item.messages.length, 0);
+    await service.send({ id: item.id, text: '解释截图A' }); await waitTurn(service, item);
+    const thread = item.threadId, first = structuredClone(item.messages[0]);
+    const same = await service.submitScreenshot(b, '比较截图A和B', item.id);
+    assert.equal(same.id, item.id); assert.equal(item.threadId, thread); assert.equal(item.messages.length, 2);
+    assert.equal(store.state.systemDrafts[item.id], '比较截图A和B');
+    await service.send({ id: item.id, text: '比较截图A和B' }); await waitTurn(service, item);
+    assert.deepEqual(item.messages[0], first);
+    assert.deepEqual(item.messages[2].systemTarget.visual.images, [pathB]);
+    assert.deepEqual(item.messages[2].screenshot.focus, b.visual.focus);
+    assert.equal(item.threadId, thread);
+    assert.equal((await service.submitScreenshot(b, '', item.id)).id, item.id);
+    const fresh = await service.submitScreenshot({ ...b, id: 'c' }, '');
+    assert.notEqual(fresh.id, item.id); assert.deepEqual(fresh.messages, []); assert.equal(fresh.threadId, undefined);
+    await service.close();
+    const reload = new Store(directory); await reload.load();
+    resumed = new Service(reload); await resumed.connect(resolve('tests/fake-codex.mjs'));
+    const restored = reload.state.conversations.find(value => value.id === item.id);
+    await resumed.send({ id: restored.id, text: '继续分析最新截图' }); await waitTurn(resumed, restored);
+    assert.equal(restored.threadId, thread);
+    assert.deepEqual(restored.messages[0], JSON.parse(JSON.stringify(first)));
+    const turns = (await readFile(log, 'utf8')).trim().split('\n').map(JSON.parse).filter(value => value.method === 'turn/start');
+    assert.deepEqual(turns.map(value => JSON.parse(value.params.input[0].text).immutableReference.visual.images), [[pathA], [pathB], [pathB]]);
+    assert.deepEqual(await readFile(pathA), png);
+  } finally {
+    await resumed?.close(); await service.close(); await rm(directory, { recursive: true, force: true });
+    if (oldLog) process.env.FAKE_RPC_LOG = oldLog; else delete process.env.FAKE_RPC_LOG;
+  }
+});
+
 test('region screenshot waits for a question, keeps the same image and thread after restart, and retries missing images', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'aside-region-')), log = join(directory, 'rpc.jsonl');
   const oldLog = process.env.FAKE_RPC_LOG; process.env.FAKE_RPC_LOG = log;
@@ -30,10 +75,10 @@ test('region screenshot waits for a question, keeps the same image and thread af
   let resumed;
   try {
     await service.connect(resolve('tests/fake-codex.mjs'));
-    const item = await service.createSystemDiscussion(reference(path), true);
+    const item = await service.createSystemDiscussion(reference(path));
     await service.saveSystemDraft({ id: item.id, text: '解释这个界面' });
     assert.equal(item.messages.length, 0); assert.equal(item.threadId, undefined);
-    const next = await service.createSystemDiscussion({ ...reference(path), id: 'region-2' }, true);
+    const next = await service.createSystemDiscussion({ ...reference(path), id: 'region-2' });
     assert.notEqual(next.id, item.id);
     await service.send({ id: item.id, text: '解释这个界面' }); await waitTurn(service, item);
     const thread = item.threadId;
@@ -53,15 +98,15 @@ test('region screenshot waits for a question, keeps the same image and thread af
     assert.equal(turns.length, 3);
     for (const turn of turns) {
       assert.deepEqual(turn.params.input.slice(1), [{ type: 'localImage', path }]);
-      assert.equal(turn.params.sandboxPolicy.type, 'readOnly');
-      assert.equal(turn.params.approvalPolicy, 'never');
+      assert.equal(turn.params.sandboxPolicy, undefined);
+      assert.equal(turn.params.approvalPolicy, undefined);
       const context = JSON.parse(turn.params.input[0].text);
       assert.deepEqual(context.immutableReference, reference(path));
       assert.match(context.responseInstruction, /固定快照/);
       assert.match(context.responseInstruction, /replacement 必须为 null/);
     }
     const config = requests.find(r => r.method === 'thread/resume').params.config;
-    assert.equal(config['features.computer_use'], false);
+    assert.equal(config, undefined);
     const before = restored.messages.length;
     await rm(path);
     await assert.rejects(resumed.send({ id: item.id, text: '缺图' }), /截图文件已丢失/);
