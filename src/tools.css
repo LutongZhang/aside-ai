@@ -1,0 +1,13 @@
+.plan-progress { border:1px solid var(--line); border-radius:8px; padding:12px 14px; margin:14px 0; font-size:11px; }
+.plan-progress strong { font-weight:550; }
+.plan-progress p { white-space:pre-wrap; overflow-wrap:anywhere; color:var(--muted); line-height:1.7; }
+.plan-progress ol { list-style:none; padding:0; margin:9px 0 0; }
+.plan-progress li { display:flex; gap:10px; margin:7px 0; line-height:1.6; }
+.plan-progress li span { white-space:nowrap; color:var(--muted); }
+.plan-progress li[data-status="in_progress"] span { color:#a18a60; }
+.plan-progress li[data-status="completed"] span { color:#75856b; }
+.question-answered { color:var(--muted); }
+.system-tool-activity { display:inline-flex; align-items:center; gap:6px; border:1px solid var(--line); border-radius:6px; padding:6px 9px; margin-top:10px; font-size:11px; }
+.system-shell .tool-drawer { width:min(680px,100vw); padding:18px; }
+.request-actions { flex-wrap:wrap; }
+.request-card p { overflow-wrap:anywhere; }

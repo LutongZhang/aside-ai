@@ -3,7 +3,13 @@
 .system-header em { font-style:normal; font-size:12px; font-weight:400; margin-left:8px; color:#888; }
 .system-header button, .system-toolbar { -webkit-app-region:no-drag; }
 .system-header button, .system-notice button { display:flex; align-items:center; padding:6px; border:0; background:none; }
-.system-toolbar { display:flex; gap:8px; padding:0 18px 12px; border-bottom:1px solid #e9e9e5; }
+.system-toolbar { display:flex; gap:8px; padding:0 18px 12px; }
+.system-model-status { display:flex; align-items:center; gap:16px; padding:0 18px 12px; border-bottom:1px solid #e9e9e5; color:#888; font-size:12px; }
+.system-model-status > span { display:flex; align-items:center; gap:6px; }
+.system-model-status strong { color:#657758; font-weight:500; }
+.system-model-name { flex:1; min-width:0; }
+.system-model-name > span, .system-model-effort { flex-shrink:0; }
+.system-model-name strong { min-width:0; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
 .system-topic { min-width:0; flex:1; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; font-size:13px; font-weight:600; align-self:center; }
 .system-toolbar button { border:0; background:none; }
 .system-toolbar .system-history { display:flex; align-items:center; gap:5px; padding:6px 8px; border:1px solid #dce4d4; border-radius:6px; background:#f3f6ed; color:#738367; font-size:11px; white-space:nowrap; }
@@ -37,6 +43,10 @@
 .system-message p { white-space:pre-wrap; margin:8px 0; }
 .system-message.user { background:#f3f3f1; padding:12px 14px; border-radius:12px; }
 .system-message-label { font-size:11px; color:#888; letter-spacing:.4px; }
+.system-file-result { margin-top:10px; font-size:12px; }
+.system-file-result small { display:block; }
+.system-file-actions { display:flex; flex-wrap:wrap; gap:6px; margin-top:6px; }
+.system-file-actions button { padding:5px 8px; border:1px solid #d7ddcf; border-radius:6px; background:#fafbf8; color:#657758; font-size:11px; }
 .system-message .code { font-family:monospace; background:#f2f2ef; padding:10px; border-radius:6px; }
 .system-proposal { margin:14px 0; padding:14px; border:1px solid #dce4d5; background:#f8faf4; border-radius:10px; line-height:1.6; }
 .system-proposal-title { display:flex; justify-content:space-between; font-size:12px; }
@@ -56,17 +66,11 @@
 .system-working { display:flex; align-items:center; gap:8px; color:#888; font-size:12px; }
 .system-choice { height:62px; overflow:hidden; border-radius:12px; background:#292e28; color:#fff; border:1px solid #5c6656; }
 .system-choice-keys { display:block; text-align:center; font-size:10px; line-height:20px; color:#c2cabb; }
-.system-bubble { width:100%; height:38px; display:flex; overflow:hidden; font-size:12px; }
-.system-bubble button { min-width:0; flex:1; display:flex; align-items:center; justify-content:center; gap:6px; padding:0 12px; border:0; background:transparent; color:inherit; font:inherit; }
-.system-bubble button:hover:not(:disabled), .system-bubble button:focus-visible { background:#424a3e; outline:0; box-shadow:inset 0 0 0 2px #a6bd8d; }
-.system-bubble svg { flex-shrink:0; }
-.system-bubble span { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-.system-bubble .bubble-new { flex:0 0 86px; padding:0 8px; border-left:1px solid #5c6656; white-space:nowrap; }
 .system-message-reference { margin:8px 0; padding:8px 10px; border:1px solid #e0e3da; border-radius:7px; font-size:12px; }
 .system-message-reference summary { cursor:pointer; color:#657758; }
 .system-message-reference small { display:block; margin-top:6px; color:#888; overflow-wrap:anywhere; }
 .system-message-reference blockquote { margin:8px 0; padding-left:10px; border-left:2px solid #abb4a5; white-space:pre-wrap; max-height:180px; overflow:auto; }
-body:has(.system-bubble) { background:transparent; }
+body:has(.system-choice) { background:transparent; }
 .system-open { display:flex; gap:8px; align-items:center; padding:10px 12px; width:100%; border:0; background:transparent; text-align:left; color:inherit; }
 .system-directory { height:100vh; display:flex; flex-direction:column; color:#35412f; background:#fafbf8; border:1px solid #d8ded3; font-size:13px; }
 .system-directory > header { display:flex; align-items:center; justify-content:space-between; padding:20px 20px 14px; }

@@ -7,6 +7,12 @@ import type { ExcelCellValue, ExcelSync } from '../shared/system.js';
 const spreadsheet = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main';
 const xmlns = 'http://www.w3.org/2000/xmlns/';
 const formulaQuotes = /"(?:[^"]|"")*"|'(?:[^']|'')*'/g;
+function modernFormula(cell: ExcelCellValue) {
+  // AppleScript's legacy formula property can change array evaluation (for example,
+  // inserting @). Let Excel load modern formulas from OOXML without this conversion.
+  return cell.kind === 'formula' && /(?<![A-Za-z0-9_.])(?:_(?:xlfn|xlws|xlpm)\.|(?:LET|LAMBDA|XLOOKUP|FILTER|UNIQUE|SORT|SORTBY|SEQUENCE|RANDARRAY)\s*\()/i
+    .test(cell.value.replace(formulaQuotes, ''));
+}
 const children = (node: Node): Element[] => Array.from(node.childNodes).filter(item => item.nodeType === 1) as Element[];
 const direct = (node: Node, name: string) => children(node).filter(item => item.namespaceURI === spreadsheet && item.localName === name);
 function xml(bytes: Uint8Array) {
@@ -167,7 +173,10 @@ export function excelSync(before: Uint8Array, after: Uint8Array): ExcelSync | un
       for (const address of new Set([...left.cells.keys(), ...right.cells.keys()])) {
         const before = left.cells.get(address) ?? { kind: 'empty' } as const;
         const after = right.cells.get(address) ?? { kind: 'empty' } as const;
-        if (JSON.stringify(before) !== JSON.stringify(after)) changes.push({ sheet: sheet.name, address, before, after });
+        if (JSON.stringify(before) !== JSON.stringify(after)) {
+          if (modernFormula(before) || modernFormula(after)) return undefined;
+          changes.push({ sheet: sheet.name, address, before, after });
+        }
       }
     }
     return { changes };

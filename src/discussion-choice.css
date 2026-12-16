@@ -1,0 +1,6 @@
+.discussion-choices { width:100%; height:38px; display:flex; overflow:hidden; font-size:12px; }
+.discussion-choices button { min-width:0; flex:1; display:flex; align-items:center; justify-content:center; gap:6px; padding:0 12px; border:0; background:transparent; color:inherit; font:inherit; }
+.discussion-choices button:hover:not(:disabled), .discussion-choices button:focus-visible, .discussion-choices button[aria-pressed=true] { background:#424a3e; outline:0; box-shadow:inset 0 0 0 2px #a6bd8d; }
+.discussion-choices svg { flex-shrink:0; }
+.discussion-choices span { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.discussion-choices .discussion-new:not(:first-child) { flex:0 0 86px; padding:0 8px; border-left:1px solid #5c6656; white-space:nowrap; }

@@ -1,0 +1,14 @@
+.access-menu{position:relative;flex:none;color:var(--text,#333)}
+.access-menu .access-trigger{display:flex;align-items:center;gap:5px;padding:5px 7px;border:0;border-radius:6px;font-size:10px;color:var(--muted,#777);white-space:nowrap;background:transparent}
+.access-trigger>svg:last-child{transform:rotate(90deg)}
+.access-popover{position:absolute;left:0;bottom:calc(100% + 10px);z-index:30;width:min(295px,calc(100vw - 40px));padding:6px;background:var(--surface,#fff);border:1px solid var(--line,#ddd);border-radius:11px;box-shadow:0 7px 30px #0002}
+.access-heading{padding:8px 9px 6px;font-size:10px;color:var(--muted,#777)}
+.access-menu .access-option{display:flex;align-items:center;gap:9px;text-align:left;width:100%;padding:10px 9px;border:0;border-radius:7px;background:transparent;color:inherit}
+.access-option>span{flex:1}
+.access-option strong{display:block;font-size:12px;font-weight:550}
+.access-option small{display:block;margin-top:5px;font-size:10px;line-height:1.6;color:var(--muted,#888)}
+.access-option:hover,.access-option[aria-pressed=true]{background:var(--subtle,#f3f3ef)}
+.access-menu .access-default{display:flex;align-items:center;justify-content:space-between;width:100%;padding:9px;border:0;border-top:1px solid var(--line,#eee);border-radius:0;font-size:10px;color:var(--muted,#777);background:transparent}
+.access-popover p{margin:4px 9px 7px;font-size:9px;line-height:1.65;color:var(--muted,#888)}
+.system-composer>.system-composer-controls{gap:7px;flex-wrap:wrap}
+.system-composer-controls>small{flex:1;min-width:100px;text-align:right}

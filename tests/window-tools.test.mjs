@@ -62,7 +62,7 @@ test('threads register window tools at creation and return each owning window wi
   assert.deepEqual(b.messages[0].systemTarget, target('B'));
   const log = (await readFile(join(directory, 'rpc.jsonl'), 'utf8')).trim().split('\n').map(JSON.parse);
   for (const started of log.filter(item => item.method === 'thread/start')) {
-    assert.deepEqual(started.params.dynamicTools.map(tool => tool.name), ['aside_read_window', 'aside_screenshot_window']);
+    assert.deepEqual(started.params.dynamicTools.map(tool => tool.name), ['aside_read_window', 'aside_screenshot_window', 'aside_verify_excel']);
     assert.equal(started.params.config, undefined);
     assert.equal(started.params.sandbox, undefined);
     assert.equal(started.params.approvalPolicy, undefined);

@@ -23,6 +23,7 @@ export class Store {
         for (const conversation of this.state.conversations) {
           // Older clients persisted a UI mode; capability now follows the task context.
           delete (conversation as typeof conversation & { mode?: unknown }).mode;
+          delete (conversation as typeof conversation & { fileRefreshPending?: unknown }).fileRefreshPending;
           if (conversation.activeTurn) conversation.error = '上次任务随 App 关闭而中断，可继续提问';
           delete conversation.activeTurn;
           for (const message of conversation.messages) if (message.status === 'streaming') message.status = 'interrupted';

@@ -1,6 +1,7 @@
 import React from 'react';
 
 const paths = {
+  shield: 'M12 3 3 7v5c0 5 9 9 9 9s9-4 9-9V7l-9-4Zm-4 9 3 3 5-6',
   folder: 'M3 7V4h6l2 3h10v13H3V7Z',
   capture: 'M8 3H3v5m13-5h5v5M3 16v5h5m13-5v5h-5M7 7h10v10H7Z',
   file: 'M14 3H5v18h14V8l-5-5ZM14 3v5h5',

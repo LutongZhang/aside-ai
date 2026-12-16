@@ -28,9 +28,9 @@ func rectBounds(_ value: CFTypeRef?) -> [String: Double]? {
 func quoted(_ s: String) -> String {
     "\"" + s.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"") + "\""
 }
-func script(_ source: String, writing: Bool = false, timeout: Int = 5) throws -> NSAppleEventDescriptor {
+func script(_ source: String, writing: Bool = false, timeout: Int = 5, prelude: String = "") throws -> NSAppleEventDescriptor {
     var error: NSDictionary?
-    guard let s = NSAppleScript(source: "with timeout of \(timeout) seconds\n" + source + "\nend timeout") else { try fail("无法编译原生应用脚本") }
+    guard let s = NSAppleScript(source: prelude + "\nwith timeout of \(timeout) seconds\n" + source + "\nend timeout") else { try fail("无法编译原生应用脚本") }
     let result = s.executeAndReturnError(&error)
     if let error {
         let code = error[NSAppleScript.errorNumber] as? Int ?? 0
@@ -73,7 +73,7 @@ final class Assistant {
     var pinned = Set<String>()
     var ownPID: pid_t = 0
     var lastExternal: pid_t?
-    var workbookSnapshots: [String: Data] = [:]
+    var workbookSnapshots: [String: WorkbookSnapshot] = [:]
     var browserReady: [pid_t: Date] = [:]
     func prepareBrowser(_ app: NSRunningApplication) -> Date? {
         guard ["com.google.Chrome", "com.microsoft.edgemac", "com.brave.Browser",
@@ -324,12 +324,17 @@ final class Assistant {
                 }
                 return
             case "fileContext": result = try fileContext(params["target"] as? [String: Any], save: params["save"] as? Bool ?? false) as Any? ?? NSNull()
-            case "returnFile":
-                guard let target = params["target"] as? [String: Any] else { try fail("原文参数无效") }
-                try returnFile(target)
             case "refreshFile":
                 guard let target = params["target"] as? [String: Any] else { try fail("文档刷新参数无效") }
                 result = try refreshFile(target, retry: params["retry"] as? Bool ?? false, sync: params["sync"] as? [String: Any])
+            case "preserveWorkbook":
+                guard let target = params["target"] as? [String: Any] else { try fail("文档恢复参数无效") }
+                result = try preserveWorkbook(target, backupPath: params["backupPath"] as? String)
+            case "inspectWorkbook":
+                guard let target = params["target"] as? [String: Any],
+                      target["bundleId"] as? String == "com.microsoft.Excel",
+                      let path = target["path"] as? String else { try fail("Excel 验收参数无效") }
+                result = try inspectWorkbook(path)
             case "pin":
                 guard let token = params["id"] as? String, var target = targets[token] else { try fail("选区已变化，请重新选择") }
                 // A bubble opens a monitored selection, which has not read the page yet.

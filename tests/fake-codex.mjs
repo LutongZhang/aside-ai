@@ -15,6 +15,12 @@ if (modelCatalog && process.env.FAKE_RPC_LOG) appendFileSync(process.env.FAKE_RP
 const send = message => process.stdout.write(JSON.stringify(message) + '\n');
 const lockDirectory = process.env.FAKE_RPC_LOG && join(dirname(process.env.FAKE_RPC_LOG), 'thread-locks');
 const threads = new Set();
+const permissions = params => ({
+  approvalPolicy: params.approvalPolicy ?? 'on-request', approvalsReviewer: params.approvalsReviewer ?? 'user',
+  sandbox: params.sandbox === 'danger-full-access' ? { type: 'dangerFullAccess' }
+    : params.sandbox === 'workspace-write' ? { type: 'workspaceWrite', writableRoots: [], networkAccess: false, excludeTmpdirEnvVar: false, excludeSlashTmp: false }
+      : { type: 'readOnly', networkAccess: false }
+});
 function claimThread(threadId, requestId) {
   if (threads.has(threadId)) return true;
   if (lockDirectory) {
@@ -82,10 +88,10 @@ createInterface({ input: process.stdin }).on('line', line => {
   else if (method === 'config/read') reply({ config: { model: override('model') ?? 'test-model', model_provider: provider ?? 'openai', mcp_servers: { external: { enabled: true } } } });
   else if (method === 'thread/start') {
     const threadId = `thread-${process.pid}-${++count}`;
-    if (claimThread(threadId, id)) reply({ thread: { id: threadId, turns: [] } });
+    if (claimThread(threadId, id)) reply({ thread: { id: threadId, turns: [] }, ...permissions(params) });
   }
   else if (method === 'thread/resume') {
-    if (claimThread(params.threadId, id)) reply({ thread: { id: params.threadId, turns: [] } });
+    if (claimThread(params.threadId, id)) reply({ thread: { id: params.threadId, turns: [] }, ...permissions(params) });
   }
   else if (method === 'thread/unsubscribe') {
     if (!threads.has(params.threadId)) { reply({ status: 'notLoaded' }); return; }
@@ -156,6 +162,12 @@ createInterface({ input: process.stdin }).on('line', line => {
     }
     reply({ turn: { id: turnId, status: 'inProgress', items: [] } });
     send({ method: 'turn/started', params: { threadId, turn: { id: turnId } } });
+    if (task === 'ASYNC_QUESTION_IDLE' || task === 'ASYNC_QUESTION_ACTIVE') {
+      send({ method: 'item/completed', params: { threadId, turnId, item: { type: 'agentMessage', id: itemId,
+        text: '请选择颜色', delivery: 'async', questions: [{ title: '颜色', options: ['蓝色', '绿色'] }, { title: '备注', options: null }] } } });
+      if (task === 'ASYNC_QUESTION_IDLE') send({ method: 'turn/completed', params: { threadId, turn: { id: turnId, status: 'completed' } } });
+      return;
+    }
     if (task.includes('WAIT_TOOL')) {
       send({ method: 'item/started', params: { threadId, turnId, item: { id: 'command-' + turnId, type: 'commandExecution', command: 'long command', status: 'inProgress' } } });
       send({ method: 'item/commandExecution/outputDelta', params: { threadId, turnId, itemId: 'command-' + turnId, delta: 'partial output\n' } });
@@ -199,6 +211,14 @@ createInterface({ input: process.stdin }).on('line', line => {
     send({ method: 'item/agentMessage/delta', params: { threadId, turnId, itemId, delta: 'Second paragraph.' } });
     send({ method: 'item/completed', params: { threadId, turnId, item: { type: 'agentMessage', id: itemId, text: 'First paragraph.\n\nSecond paragraph.' } } });
     send({ method: 'turn/completed', params: { threadId, turn: { id: turnId, status: 'completed' } } });
+  } else if (method === 'turn/steer') {
+    if (params.input[0].text.includes('FAIL_STEER')) {
+      send({ id, error: { code: -32000, message: 'injected steer rejection' } }); return;
+    }
+    reply({ turnId: params.expectedTurnId });
+    send({ method: 'item/completed', params: { threadId: params.threadId, turnId: params.expectedTurnId,
+      item: { type: 'agentMessage', id: `steer-answer-${params.clientUserMessageId}`, text: params.input[0].text } } });
+    send({ method: 'turn/completed', params: { threadId: params.threadId, turn: { id: params.expectedTurnId, status: 'completed' } } });
   } else if (method === 'turn/interrupt') {
     reply({});
     send({ method: 'turn/completed', params: { threadId: params.threadId, turn: { id: params.turnId, status: 'interrupted' } } });

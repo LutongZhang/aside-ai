@@ -48,6 +48,19 @@ test('shared strings and inline strings resolve to the same text; cached formula
   });
   assert.deepEqual(excelSync(before, after), { changes: [] });
 });
+test('changed modern formulas use OOXML refresh while unchanged formulas and literal names allow native cell edits', () => {
+  const before = workbook();
+  for (const formula of ['_xlfn.XLOOKUP(A2,A1:A3,B1:B3)', 'SUM(_xlfn._xlws.FILTER(A1:A3,B1:B3=1))',
+    '_xlfn.LET(_xlpm.x,A1:A3,SUM(_xlpm.x))', 'SUM(_xlfn.UNIQUE(A1:A3))', 'LET(x,A1:A3,SUM(x))']) {
+    const modern = edit(before, { 'xl/worksheets/sheet1.xml': source => source.replace('<v>12</v>', `<f>${formula}</f>`) });
+    assert.equal(excelSync(before, modern), undefined);
+    assert.equal(excelSync(modern, before), undefined);
+    const input = edit(modern, { 'xl/worksheets/sheet1.xml': source => source.replace('旧值', '新值') });
+    assert.equal(excelSync(modern, input)?.changes.length, 1);
+  }
+  const literal = edit(before, { 'xl/worksheets/sheet1.xml': source => source.replace('<v>12</v>', '<f>IF(A2="LET(","_xlfn.XLOOKUP",0)</f>') });
+  assert.equal(excelSync(before, literal)?.changes.length, 1);
+});
 function sharedWorkbook() {
   return edit(workbook(), {
     'xl/worksheets/sheet1.xml': source => source

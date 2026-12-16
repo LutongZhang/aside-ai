@@ -8,7 +8,7 @@ import { Credentials } from './providers.cjs';
 import { Service } from './service.cjs';
 import { saveWorkspaceFile, workspacePath } from './files.cjs';
 import { forgetConversation, forgetDiscussion } from '../shared/discussions.js';
-import { currentSystemDiscussion, discussionDirectory, discussionTitle, selectionDiscussion } from '../shared/system-discussions.js';
+import { currentSystemDiscussion, discussionDirectory, discussionTitle } from '../shared/system-discussions.js';
 import { SystemAssistant } from './system.cjs';
 import { screenshotPreview } from './screenshot.cjs';
 import { ScreenshotDraft } from './screenshot-draft.cjs';
@@ -31,7 +31,7 @@ let regionController: AbortController | undefined;
 type ScreenshotSession = {
   id: string; views: Map<BrowserWindow, ScreenshotDraft>; drafts: ScreenshotDraft[];
   complete: (item: Conversation | null) => void; submitting?: Promise<void>; ended: boolean;
-  discussion?: { id: string; title: string };
+  discussion?: { id: string; title: string; active?: boolean };
 };
 let screenshotSession: ScreenshotSession | undefined;
 let shortcuts: ShortcutsManager;
@@ -148,7 +148,7 @@ function captureScreenshot(discussionId = currentSystemDiscussion(service.store.
   const result = new Promise<Conversation | null>(resolve => { complete = resolve; });
   const discussion = discussionDirectory(service.store.state).find(item => item.id === discussionId);
   const draftSession: ScreenshotSession = { id: randomUUID(), views: new Map(), drafts: [], complete, ended: false,
-    discussion: discussion && { id: discussion.id, title: discussionTitle(discussion) } };
+    discussion: discussion && { id: discussion.id, title: discussionTitle(discussion), active: !!discussion.activeTurn } };
   screenshotSession = draftSession;
   const temporary = join(app.getPath('userData'), 'screenshot-drafts', draftSession.id);
   const end = () => { if (!draftSession.submitting) complete(null); };
@@ -276,7 +276,7 @@ function updateSelection(selection?: SystemSelection) {
 }
 function showSelectionChoice(selection: SystemSelection) {
   if (!system.status.enabled) return;
-  const width = selectionDiscussion(service.store.state, selection) ? 340 : 220;
+  const width = currentSystemDiscussion(service.store.state) ? 340 : 220;
   const height = 62;
   if (!bubble) {
     bubble = new BrowserWindow({
@@ -416,7 +416,6 @@ function registerIPC() {
     systemDirectory: showDirectory,
     systemDirectoryHide: () => directory?.hide(),
     systemView: input => service.saveSystemView(input),
-    systemReturn: id => service.returnSystemFile(id),
     showMain: () => { if (regionController) return; bubble?.hide(); directory?.hide(); if (!window) createWindow(); window?.show(); window?.focus(); },
     systemDiscuss: discussSelection,
     systemChoiceHide: () => bubble?.hide(),
@@ -424,6 +423,7 @@ function registerIPC() {
     systemHide: () => panel?.hide(),
     systemDraft: input => service.saveSystemDraft(input),
     applySystemProposal: input => service.applySystemProposal(input),
+    refreshSystemFile: input => service.refreshSystemFile(input),
     createDocumentComment: input => service.createDocumentComment(input),
     applyDocumentProposal: input => service.applyDocumentProposal(input),
     restoreDocument: input => service.restoreDocument(input),
@@ -446,6 +446,7 @@ function registerIPC() {
       return deleted;
     },
     send: input => service.send(input),
+    access: input => service.access(input),
     applyRewrite: input => service.applyRewrite(input),
     restoreAnswer: input => service.restoreAnswer(input),
     interrupt: id => service.interrupt(id),

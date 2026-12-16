@@ -184,17 +184,21 @@ test('document discussions generate proposals through independent Codex threads 
   assert.equal(proposal.status, 'applied'); assert.equal(proposal.appliedRevision, 2);
   assert.equal((await service.documents.view(view.document.id)).sheets[0].cells.find(cell => cell.address === 'B2').value, 123);
 }));
-test('document tasks use isolated directories and do not release a real workspace writer lock', () => withDocument('csv', async ({ service, conversation, view, workspace }) => {
+test('document tasks use isolated directories and do not interrupt parallel workspace turns', () => withDocument('csv', async ({ service, conversation, view, workspace }) => {
   await service.connect(fixture);
   const writer = await service.createConversation(workspace.id);
   await service.send({ id: writer.id, text: 'WAIT' });
+  const writerTurn = writer.activeTurn;
   const a = await service.createDocumentComment({ parentId: conversation.id, revision: 1, selection: range(view, 'A2') });
   const b = await service.createDocumentComment({ parentId: conversation.id, revision: 1, selection: range(view, 'A3') });
   await Promise.all([service.send({ id: a.id, text: 'WAIT' }), service.send({ id: b.id, text: 'WAIT' })]);
   assert.notEqual(a.threadId, b.threadId);
   await service.interrupt(a.id);
-  const blocked = await service.createConversation(workspace.id);
-  await assert.rejects(service.send({ id: blocked.id, text: 'hello' }), /已有修改任务/);
+  const other = await service.createConversation(workspace.id);
+  await service.send({ id: other.id, text: 'hello' });
+  while (other.activeTurn) await once(service, 'event');
+  assert.equal(writer.activeTurn, writerTurn);
+  assert.ok(b.activeTurn);
   await service.interrupt(b.id); await service.interrupt(writer.id);
   await propose(service, a, '{"cells":[{"address":"A2","value":"done"}]}');
 }));
