@@ -73,7 +73,6 @@ final class Assistant {
     var pinned = Set<String>()
     var ownPID: pid_t = 0
     var lastExternal: pid_t?
-    var workbookSnapshots: [String: WorkbookSnapshot] = [:]
     var browserReady: [pid_t: Date] = [:]
     func prepareBrowser(_ app: NSRunningApplication) -> Date? {
         guard ["com.google.Chrome", "com.microsoft.edgemac", "com.brave.Browser",
@@ -326,15 +325,7 @@ final class Assistant {
             case "fileContext": result = try fileContext(params["target"] as? [String: Any], save: params["save"] as? Bool ?? false) as Any? ?? NSNull()
             case "refreshFile":
                 guard let target = params["target"] as? [String: Any] else { try fail("文档刷新参数无效") }
-                result = try refreshFile(target, retry: params["retry"] as? Bool ?? false, sync: params["sync"] as? [String: Any])
-            case "preserveWorkbook":
-                guard let target = params["target"] as? [String: Any] else { try fail("文档恢复参数无效") }
-                result = try preserveWorkbook(target, backupPath: params["backupPath"] as? String)
-            case "inspectWorkbook":
-                guard let target = params["target"] as? [String: Any],
-                      target["bundleId"] as? String == "com.microsoft.Excel",
-                      let path = target["path"] as? String else { try fail("Excel 验收参数无效") }
-                result = try inspectWorkbook(path)
+                result = try refreshFile(target)
             case "pin":
                 guard let token = params["id"] as? String, var target = targets[token] else { try fail("选区已变化，请重新选择") }
                 // A bubble opens a monitored selection, which has not read the page yet.

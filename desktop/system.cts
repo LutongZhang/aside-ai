@@ -4,7 +4,8 @@ import { createInterface } from 'node:readline';
 import { join } from 'node:path';
 import { mkdir, rm } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
-import type { SystemBridge, SystemSelection, SystemStatus, SystemFileContext, SystemFileRefresh, ExcelSync, ExcelInspection } from '../shared/system.js';
+import type { SystemBridge, SystemSelection, SystemStatus, SystemFileContext, SystemFileRefresh, ExcelInspection } from '../shared/system.js';
+import { inspectExcel } from './excel.cjs';
 
 export class SystemAssistant extends EventEmitter implements SystemBridge {
   status: SystemStatus = { supported: process.platform === 'darwin', enabled: false, trusted: false };
@@ -52,7 +53,7 @@ export class SystemAssistant extends EventEmitter implements SystemBridge {
       const timer = setTimeout(() => {
         this.pending.delete(id);
         reject(new Error(method === 'apply' ? '回写结果未确认，请检查原应用后重新选择' : '原应用响应超时，请重试'));
-      }, ['inspectWorkbook', 'refreshFile', 'preserveWorkbook', 'fileContext'].includes(method) ? 195000 : 15000);
+      }, ['refreshFile', 'fileContext'].includes(method) ? 195000 : 15000);
       this.pending.set(id, { resolve, reject, timer });
       this.child!.stdin.write(`${JSON.stringify({ id, method, params })}\n`, error => {
         if (error) { clearTimeout(timer); this.pending.delete(id); reject(error); }
@@ -124,14 +125,12 @@ export class SystemAssistant extends EventEmitter implements SystemBridge {
     }
     return (await this.request('fileContext', { target, save })) ?? undefined;
   }
-  async refreshFile(target: SystemFileContext, retry = false, sync?: ExcelSync): Promise<SystemFileRefresh> {
-    return this.request('refreshFile', { target, retry, sync });
-  }
-  async preserveWorkbook(target: SystemFileContext, backupPath?: string): Promise<SystemFileRefresh> {
-    return this.request('preserveWorkbook', { target, backupPath });
+  async refreshFile(target: SystemFileContext): Promise<SystemFileRefresh> {
+    return this.request('refreshFile', { target });
   }
   async inspectWorkbook(target: SystemFileContext): Promise<ExcelInspection> {
-    return this.request('inspectWorkbook', { target });
+    if (!this.status.enabled) throw new Error('请先启用系统助手');
+    return inspectExcel(target);
   }
   async apply(target: SystemSelection, replacement: string) {
     if (!this.status.enabled) throw new Error('请先启用系统助手');

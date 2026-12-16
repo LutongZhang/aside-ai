@@ -2,7 +2,6 @@
 import { createInterface } from 'node:readline';
 import { appendFileSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { strFromU8, strToU8, unzipSync, zipSync } from 'fflate';
 if (process.argv.includes('--version')) { console.log('codex-cli 0.142.0'); process.exit(0); }
 const override = key => {
   const value = process.argv.find(arg => arg.startsWith(`${key}=`));
@@ -118,20 +117,14 @@ createInterface({ input: process.stdin }).on('line', line => {
       return;
     }
     const direct = task.startsWith('{') ? JSON.parse(task) : undefined;
-    if (direct?.kind === 'Aside direct Office editing') {
+    if (direct?.kind === 'Aside direct Office editing' || direct?.kind === 'Aside live Excel editing') {
       reply({ turn: { id: turnId, status: 'inProgress', items: [] } });
       send({ method: 'turn/started', params: { threadId, turn: { id: turnId } } });
       if (direct.task === 'WAIT') return;
-      const bytes = readFileSync(direct.document.path);
+      const live = direct.kind === 'Aside live Excel editing';
+      const bytes = live ? Buffer.from(direct.document.path) : readFileSync(direct.document.path);
       const previous = bytes[0] === 0x50 && bytes[1] === 0x4b ? 'Office 完整文件' : bytes.toString('utf8');
-      if (direct.task.startsWith('EDIT:')) writeFileSync(direct.document.path, previous + direct.task.slice(5));
-      if (direct.task === 'EDIT_XLSX' || direct.task === 'EDIT_XLSX_LAYOUT') {
-        const files = unzipSync(bytes), name = 'xl/worksheets/sheet1.xml', source = strFromU8(files[name]);
-        files[name] = strToU8(direct.task === 'EDIT_XLSX'
-          ? source.replace('<c r="A2" t="str"><v>旧值</v></c>', '<c r="A2" t="str"><v>新值</v></c>')
-          : source.replace('<row r="2"', '<row ht="30" customHeight="1" r="2"'));
-        writeFileSync(direct.document.path, zipSync(files));
-      }
+      if (!live && direct.task.startsWith('EDIT:')) writeFileSync(direct.document.path, previous + direct.task.slice(5));
       const text = `完整文件：${previous}；当前选区：${direct.document.selection.ranges?.join(',') ?? direct.document.selection.label}`;
       send({ method: 'item/completed', params: { threadId, turnId, item: { type: 'agentMessage', id: itemId, text } } });
       send({ method: 'turn/completed', params: { threadId, turn: { id: turnId, status: direct.task === 'FAIL' ? 'failed' : 'completed', error: direct.task === 'FAIL' ? { message: 'injected file turn failure' } : undefined } } });

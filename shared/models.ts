@@ -124,7 +124,7 @@ export type DesktopAPI = {
   systemDirectoryHide(): Promise<void>;
   showMain(): Promise<void>;
   applySystemProposal(input: { conversationId: string; proposalId: string }): Promise<void>;
-  refreshSystemFile(input: { conversationId: string; messageId: string; action: 'retry' | 'preserve' }): Promise<SystemFileEdit>;
+  refreshSystemFile(input: { conversationId: string; messageId: string; action: 'retry' }): Promise<SystemFileEdit>;
   createDocumentComment(input: { parentId: string; selection: DocumentSelection; revision: number }): Promise<Conversation>;
   applyDocumentProposal(input: { commentId: string; proposalId: string }): Promise<DocumentView>;
   restoreDocument(input: { id: string; revision: number }): Promise<DocumentView>;

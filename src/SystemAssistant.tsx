@@ -19,13 +19,13 @@ const api = window.aside;
 function SystemFileResult({ conversation, message, onError }: { conversation: Conversation; message: Message; onError: (text: string) => void }) {
   const [busy, setBusy] = useState(false);
   const result = message.fileEdit;
-  if (!result) return null;
+  if (!result || result.path.toLowerCase().endsWith('.xlsx')) return null;
   const latest = conversation.messages.filter(item => item.fileEdit?.path === result.path).at(-1) === message;
-  const recover = async (action: 'retry' | 'preserve') => {
+  const recover = async () => {
     if (!api) return;
     setBusy(true);
     try {
-      const refreshed = await api.refreshSystemFile({ conversationId: conversation.id, messageId: message.id, action });
+      const refreshed = await api.refreshSystemFile({ conversationId: conversation.id, messageId: message.id, action: 'retry' });
       onError(refreshed.error ?? '');
     }
     catch (error: any) { onError(error.message); }
@@ -33,13 +33,10 @@ function SystemFileResult({ conversation, message, onError }: { conversation: Co
   };
   return <div className="system-file-result">
     <small className={result.error ? 'system-error' : ''}>{result.error ?? (result.changed
-      ? ({ inPlace: '已修改文件 · 原窗口已同步', reopened: '已修改文件 · Office 已重新打开', closed: '已修改文件 · 原窗口已关闭' })[result.method!] ?? '已修改文件 · Office 已同步'
+      ? ({ reopened: '已修改文件 · Office 已重新打开', closed: '已修改文件 · 原窗口已关闭' })[result.method!] ?? '已修改文件 · Office 已同步'
       : '已读取文件 · 本轮未修改')}</small>
-    {result.backupPath && <small title={result.backupPath}>窗口副本位置：{result.backupPath}</small>}
     {latest && (result.status === 'pending' || result.status === 'error') && <div className="system-file-actions">
-      <button disabled={!api || busy || !!conversation.activeTurn} onClick={() => void recover('retry')}>{busy ? '正在恢复…' : '重试刷新'}</button>
-      {result.reason === 'conflict' && result.path.toLowerCase().endsWith('.xlsx') && <button disabled={!api || busy || !!conversation.activeTurn}
-        onClick={() => void recover('preserve')}>保留窗口副本并打开 AI 新版</button>}
+      <button disabled={!api || busy || !!conversation.activeTurn} onClick={() => void recover()}>{busy ? '正在刷新…' : '重试刷新'}</button>
     </div>}
   </div>;
 }

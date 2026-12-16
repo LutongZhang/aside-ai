@@ -1,6 +1,6 @@
 {
   "name": "aside",
-  "version": "0.5.28",
+  "version": "0.5.29",
   "description": "Aside desktop client for anchored AI discussions",
   "private": true,
   "type": "module",
@@ -30,7 +30,8 @@
       "package.json"
     ],
     "asarUnpack": [
-      "dist-desktop/native/aside-assistant"
+      "dist-desktop/native/aside-assistant",
+      "dist-desktop/excel/**/*"
     ],
     "mac": {
       "identity": "-",
@@ -41,7 +42,7 @@
       "icon": "desktop/icon.icns",
       "category": "public.app-category.developer-tools",
       "extendInfo": {
-        "NSAppleEventsUsageDescription": "Aside 读取当前 Office 文档和选区，保存当前编辑，并在 Codex 直接修改文件后刷新文档。"
+        "NSAppleEventsUsageDescription": "Aside 读取 Office 文档和选区，通过 xlwings 直接编辑 Excel 工作簿，并刷新 Word 和 PowerPoint 文档。"
       },
       "target": [
         {

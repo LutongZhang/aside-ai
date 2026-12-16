@@ -11,23 +11,19 @@ export type SystemFileContext = {
 };
 export type SystemFileRefresh = {
   status: 'refreshed' | 'pending' | 'error';
-  method?: 'inPlace' | 'reopened' | 'closed';
+  method?: 'reopened' | 'closed';
   reason?: 'read' | 'conflict' | 'refresh';
-  backupPath?: string;
   error?: string;
 };
 export type SystemFileEdit = Omit<SystemFileRefresh, 'status'> & {
   path: string; changed: boolean; status: 'unchanged' | SystemFileRefresh['status'];
 };
-export type ExcelCellValue = { kind: 'empty' } | { kind: 'text' | 'formula'; value: string }
-  | { kind: 'number'; value: number } | { kind: 'boolean'; value: boolean };
-export type ExcelSync = { changes: { sheet: string; address: string; before: ExcelCellValue; after: ExcelCellValue }[] };
 export type ExcelInspection = {
   path: string; saved: boolean;
   sheets: { name: string; range: string; values: unknown; formulas: unknown; charts: {
     name: string; type: string; title: string; left: number; top: number; width: number; height: number;
     series: { name: unknown; formula: unknown; x: unknown; y: unknown }[];
-    axes: { type: string; group: string; exists: boolean; labelPosition: string; title: string }[];
+    axes: { type: string; group: string; exists: boolean; title: string }[];
   }[] }[];
 };
 export type ScreenshotFocus = { x: number; y: number; width: number; height: number };
@@ -81,7 +77,6 @@ export interface SystemBridge {
   visualContext(target: SystemSelection): Promise<SystemSelection>;
   apply(target: SystemSelection, replacement: string): Promise<void>;
   fileContext(target?: SystemFileContext, save?: boolean): Promise<SystemFileContext | undefined>;
-  refreshFile(target: SystemFileContext, retry?: boolean, sync?: ExcelSync): Promise<SystemFileRefresh>;
-  preserveWorkbook(target: SystemFileContext, backupPath?: string): Promise<SystemFileRefresh>;
+  refreshFile(target: SystemFileContext): Promise<SystemFileRefresh>;
   inspectWorkbook(target: SystemFileContext): Promise<ExcelInspection>;
 }
