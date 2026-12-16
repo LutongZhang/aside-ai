@@ -4,6 +4,32 @@
 
 Aside 使用 Electron + React，通过 stdin/stdout JSON-RPC 连接本机 `codex app-server`，沿用 Codex 登录、模型配置和 Agent 运行层。支持本机 Codex、DeepSeek、千问 Qwen、智谱 GLM、Kimi 和自定义 Responses API 服务。界面中的回答来自实际模型；浏览器独立预览不提供模拟 AI 回复。
 
+## 主要功能演示
+
+以下为 Mac 安装版的实际操作与模型回复，使用公开演示样例，等待过程已剪短。
+
+### 在长回答旁追问与改写
+
+选中回答中的一段文字，点击「问 AI」，即可在右侧围绕这段继续讨论。提出修改要求后，查看 AI 的改写建议，点击「应用到原文」生成新版本；原来的回答、引用与讨论历史继续保留。
+
+![在长回答旁选中文字、发起独立讨论并应用改写](docs/demos/paragraph-discussion.gif)
+
+### 在 Office 旁直接编辑文件
+
+在 Word、Excel 或 PowerPoint 中选中内容，按 `⌘⇧Enter`，选择继续已有讨论或新建，再输入修改要求。AI 以整份文件为上下文，直接修改原文件。下面以 Excel 为例：更新销量、写入半年合计公式、生成原生柱形图并保存。
+
+![在 Excel 旁提出修改要求，AI 直接更新单元格、公式和图表](docs/demos/office-editing.gif)
+
+Office 文件修改直接执行；Aside 聊天正文的改写使用上一段演示中的「应用到原文」。
+
+### 截图标红框后提问
+
+在目标窗口按 `⌘⇧2`，点击「红框」并拖动标出重点，输入问题，按 `⌘Enter` 发送。AI 收到原窗口截图与重点标注，在悬浮助手中回答；后续可以在同一讨论里继续追问。
+
+![截取原窗口、标红框并围绕重点向 AI 提问](docs/demos/screenshot-question.gif)
+
+快捷键为默认设置，可在设置中修改。截图提问需要支持图片输入的模型。
+
 ## 安装版首次使用
 
 当前安装包支持 Apple Silicon Mac，截图功能需要 macOS 14+。解压后将 Aside.app 放入「应用程序」并打开。安装包已包含系统桥、Python 和 xlwings；Excel 编辑需要本机 Microsoft Excel，首次使用按 macOS 提示授权自动化控制。安装包尚未内置 Codex CLI，也不会自动安装 Codex。

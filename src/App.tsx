@@ -1,4 +1,5 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import appIcon from '../desktop/icon.svg';
 import { Icon } from './Icon';
 import { AnnotatedText } from './AnnotatedText';
 import { RewriteCard } from './RewriteCard';
@@ -504,7 +505,7 @@ export function App() {
                 onRefresh={() => void openDocument(documentView.document.path)} />}
               {main?.systemTarget && <div className="system-reference"><strong>{main.systemTarget.app} · 原选区</strong><small>{main.systemTarget.document}</small><blockquote>{main.systemTarget.text}</blockquote><button onClick={() => api && void run(() => api.systemShow(main.id))}>在悬浮助手中继续讨论</button></div>}
               {!main?.messages.length && !main?.documentId && !main?.systemTarget && <div className="welcome">
-                <div className="welcome-mark">a<span>·</span></div>
+                <img className="welcome-mark" src={appIcon} alt="Aside" width={88} height={88} />
                 <span className="eyebrow">A LITTLE SPACE FOR BIG IDEAS</span>
                 <h1>从一个问题开始。<br /><span>在每个疑问旁，继续。</span></h1>
                 <p>与 Codex 一起工作。读到不明白的地方，<br />选中文字，就能在原文旁展开独立讨论。</p>
