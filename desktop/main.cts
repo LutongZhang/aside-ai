@@ -581,7 +581,11 @@ app.whenReady().then(async () => {
   service.on('open-url', url => external(url).catch(() => {}));
   registerIPC();
   if (process.platform === 'darwin') {
-    tray = new Tray(nativeImage.createFromNamedImage('NSTouchBarComposeTemplate'));
+    const image = nativeImage.createFromPath(app.isPackaged
+      ? join(process.resourcesPath, 'trayTemplate.png')
+      : join(app.getAppPath(), 'desktop/trayTemplate.png'));
+    image.setTemplateImage(true);
+    tray = new Tray(image);
     tray.setToolTip('Aside · 系统助手');
     tray.on('click', () => { if (directory?.isVisible()) directory.hide(); else void showDirectory(); });
     tray.on('right-click', () => { directory?.hide(); if (trayMenu) tray?.popUpContextMenu(trayMenu); });

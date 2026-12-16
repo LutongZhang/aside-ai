@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="paper" x1="512" y1="72" x2="512" y2="952" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#FFFEFA"/><stop offset="1" stop-color="#EFEDE7"/>
+    </linearGradient>
+    <filter id="shadow" x="-25%" y="-25%" width="150%" height="160%">
+      <feDropShadow dy="12" stdDeviation="14" flood-color="#24242C" flood-opacity=".16"/>
+    </filter>
+  </defs>
+  <rect x="76" y="76" width="872" height="872" rx="202" fill="url(#paper)" filter="url(#shadow)"/>
+  <rect x="77" y="77" width="870" height="870" rx="201" fill="none" stroke="#DCD9D1" stroke-width="2"/>
+  <g id="symbol" fill="none" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M560 296H382C340 296 306 330 306 372V652C306 694 340 728 382 728H560" stroke="#2C2D32" stroke-width="76"/>
+    <path d="M694 390V634" stroke="#CB795B" stroke-width="76"/>
+  </g>
+</svg>

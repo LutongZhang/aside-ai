@@ -1,6 +1,6 @@
 {
   "name": "aside",
-  "version": "0.5.29",
+  "version": "0.5.31",
   "description": "Aside desktop client for anchored AI discussions",
   "private": true,
   "type": "module",
@@ -11,8 +11,9 @@
     "build": "npm run check && vite build --base ./ && node scripts/build-desktop.mjs && node scripts/export-preview.mjs",
     "desktop": "npm run build && electron .",
     "desktop:dev": "node scripts/dev-desktop.mjs",
-    "package": "npm run build && electron-builder --mac zip --arm64 --publish never",
-    "package:dmg": "npm run build && electron-builder --mac dmg --arm64 --publish never",
+    "icons": "node scripts/create-icon.cjs",
+    "package": "npm run icons && npm run build && electron-builder --mac zip --arm64 --publish never",
+    "package:dmg": "npm run icons && npm run build && electron-builder --mac dmg --arm64 --publish never",
     "preview": "vite preview --host 127.0.0.1 --port 4173 --strictPort",
     "test:integration": "node --test tests/*.test.mjs"
   },
@@ -32,6 +33,10 @@
     "asarUnpack": [
       "dist-desktop/native/aside-assistant",
       "dist-desktop/excel/**/*"
+    ],
+    "extraResources": [
+      { "from": "desktop/trayTemplate.png", "to": "trayTemplate.png" },
+      { "from": "desktop/trayTemplate@2x.png", "to": "trayTemplate@2x.png" }
     ],
     "mac": {
       "identity": "-",
