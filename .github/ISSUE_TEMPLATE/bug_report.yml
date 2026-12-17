@@ -1,0 +1,32 @@
+name: Bug report / 问题反馈
+description: Report a reproducible issue using sanitized examples.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        安全漏洞请按 SECURITY.md 私密报告。不要上传密钥、认证文件、完整会话目录或私人 Office 文件。
+  - type: input
+    id: versions
+    attributes:
+      label: Versions / 版本
+      description: Aside version or commit, macOS version, chip, Codex version.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Reproduction / 复现步骤
+      description: Include a minimal public sample if needed.
+    validations:
+      required: true
+  - type: textarea
+    id: behavior
+    attributes:
+      label: Expected and actual behavior / 预期与实际行为
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Evidence / 证据
+      description: Sanitized screenshots, error text or logs; model provider and relevant permissions.

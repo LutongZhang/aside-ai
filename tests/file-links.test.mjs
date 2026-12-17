@@ -25,7 +25,7 @@ const { AnnotatedText } = await import(await rendererModule('src/AnnotatedText.t
 }));
 
 test('the reported PPT Markdown renders a clickable link without changing visible text or anchor offsets', () => {
-  const href = '/Users/bytedance/Library/Application Support/Aside/chat-workspace/Transaction-Isolation-and-MVCC.pptx';
+  const href = '/Users/example/Library/Application Support/Aside/chat-workspace/Transaction-Isolation-and-MVCC.pptx';
   const label = '下载《事务隔离与 MVCC》PPT';
   const [block] = blocks(`[${label}](<${href}>)`, 'answer');
   const { id, kind, text, links } = block;

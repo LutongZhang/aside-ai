@@ -3,6 +3,19 @@
   "version": "0.5.35",
   "description": "Aside desktop client for anchored AI discussions",
   "private": true,
+  "license": "Apache-2.0",
+  "author": "LutongZhang",
+  "homepage": "https://github.com/LutongZhang/aside-ai#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/LutongZhang/aside-ai.git"
+  },
+  "bugs": {
+    "url": "https://github.com/LutongZhang/aside-ai/issues"
+  },
+  "engines": {
+    "node": ">=22"
+  },
   "type": "module",
   "main": "dist-desktop/desktop/main.cjs",
   "scripts": {
@@ -14,6 +27,7 @@
     "icons": "node scripts/create-icon.cjs",
     "package": "npm run icons && npm run build && electron-builder --mac zip --arm64 --publish never",
     "package:dmg": "npm run icons && npm run build && electron-builder --mac dmg --arm64 --publish never",
+    "verify:package": "node scripts/verify-package.mjs",
     "preview": "vite preview --host 127.0.0.1 --port 4173 --strictPort",
     "test:integration": "node --test tests/*.test.mjs"
   },
@@ -28,7 +42,10 @@
       "dist/**/*",
       "dist-desktop/**/*",
       "!dist-desktop/native/module-cache/**/*",
-      "package.json"
+      "package.json",
+      "LICENSE",
+      "NOTICE",
+      "THIRD_PARTY_NOTICES.md"
     ],
     "asarUnpack": [
       "dist-desktop/native/aside-assistant",
@@ -40,6 +57,7 @@
     ],
     "mac": {
       "identity": "-",
+      "minimumSystemVersion": "14.0",
       "hardenedRuntime": false,
       "binaries": [
         "Contents/Resources/app.asar.unpacked/dist-desktop/native/aside-assistant"
@@ -86,6 +104,9 @@
   },
   "overrides": {
     "tar": "^8.1.2",
-    "minimatch": "^11.0.10"
+    "minimatch": "^11.0.10",
+    "app-builder-lib": {
+      "semver": "^7.8.6"
+    }
   }
 }

@@ -15,6 +15,9 @@ desktop/Aside.iconset/
 *.tsbuildinfo
 __pycache__/
 .DS_Store
+.env
+.env.*
+!.env.example
 
 # AI 工作过程产生的杂项文件
 /ai-artifacts/

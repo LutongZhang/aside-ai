@@ -1,0 +1,61 @@
+name: Draft macOS release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing version tag, for example v0.5.35
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: macos-15
+    timeout-minutes: 40
+    permissions:
+      contents: write
+    env:
+      RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+      CSC_IDENTITY_AUTO_DISCOVERY: "false"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref_name }}
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: "0.11.7"
+      - name: Verify version and tag
+        run: |
+          git show-ref --verify "refs/tags/$RELEASE_TAG"
+          node -e 'const p=require("./package.json");if(process.arch!=="arm64"||process.env.RELEASE_TAG!==`v${p.version}`)process.exit(1)'
+      - name: Build and test
+        run: |
+          npm ci
+          npm run package
+          npm run test:integration
+          npm run verify:package
+      - name: Generate checksums
+        working-directory: release
+        run: shasum -a 256 ./*.zip > SHA256SUMS.txt
+      - name: Create draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$RELEASE_TAG" release/*.zip release/SHA256SUMS.txt \
+            LICENSE NOTICE THIRD_PARTY_NOTICES.md \
+            --draft --verify-tag --title "Aside $RELEASE_TAG" \
+            --notes-file docs/release-notes.md
