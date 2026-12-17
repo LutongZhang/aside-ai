@@ -88,7 +88,7 @@
     "parse5": "^8.1.1",
     "pngjs": "^7.0.0",
     "react": "18.3.1",
-    "react-dom": "18.3.1",
+    "react-dom": "19.3.1",
     "xlsx": "https://cdn.sheetjs.com/xlsx-0.20.3/xlsx-0.20.3.tgz",
     "xlsx-calc": "^0.9.2"
   },
@@ -96,7 +96,7 @@
     "@types/node": "^22.20.7",
     "@types/pngjs": "^6.0.5",
     "@types/react": "^18.3.18",
-    "@types/react-dom": "^18.3.5",
+    "@types/react-dom": "^19.3.0",
     "electron": "^45.6.1",
     "electron-builder": "^26.18.0",
     "typescript": "^5.7.3",
