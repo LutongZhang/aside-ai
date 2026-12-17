@@ -63,6 +63,7 @@ export type SystemSelection = {
 export type SystemStatus = {
   supported: boolean; enabled: boolean; trusted: boolean; error?: string;
   selection?: SystemSelection;
+  following?: boolean; selectionState?: 'selected' | 'empty' | 'unknown'; selectionError?: string;
 };
 export type SystemProposal = {
   id: string; target: SystemSelection; replacement: string;
@@ -72,6 +73,7 @@ export type SystemProposal = {
 export interface SystemBridge {
   status: SystemStatus;
   capture(): Promise<SystemSelection>;
+  pin(id: string): Promise<SystemSelection>;
   readWindow(target?: SystemSelection): Promise<SystemSelection>;
   captureWindow(root: string): Promise<SystemSelection>;
   visualContext(target: SystemSelection): Promise<SystemSelection>;

@@ -26,7 +26,10 @@ export class SystemAssistant extends EventEmitter implements SystemBridge {
       try {
         const data = JSON.parse(line);
         if (data.event === 'selection') {
-          this.status.selection = data.selection ?? undefined;
+          if (!this.status.following) return;
+          if (data.selectionState !== 'unknown') this.status.selection = data.selection ?? undefined;
+          this.status.selectionState = data.selectionState;
+          this.status.selectionError = data.selectionError;
           this.emit('selection', this.status.selection); return;
         }
         const pending = this.pending.get(data.id);
@@ -40,7 +43,7 @@ export class SystemAssistant extends EventEmitter implements SystemBridge {
       this.child = undefined;
       for (const pending of this.pending.values()) { clearTimeout(pending.timer); pending.reject(error); }
       this.pending.clear();
-      this.status = { ...this.status, enabled: false, selection: undefined, error: error.message };
+      this.status = { ...this.status, enabled: false, following: false, selection: undefined, selectionState: 'unknown', selectionError: error.message, error: error.message };
       this.emit('status', this.status);
     };
     child.on('error', disconnected);
@@ -63,7 +66,7 @@ export class SystemAssistant extends EventEmitter implements SystemBridge {
   async enable(enabled: boolean) {
     if (!this.status.supported) return this.status;
     const result = await this.request('enable', { enabled, pid: process.pid });
-    this.status = { ...this.status, enabled, trusted: result.trusted, error: undefined, selection: undefined };
+    this.status = { ...this.status, enabled, trusted: result.trusted, error: undefined, selection: undefined, selectionState: undefined, selectionError: undefined };
     this.emit('status', this.status); return this.status;
   }
   async refresh() {
@@ -87,7 +90,16 @@ export class SystemAssistant extends EventEmitter implements SystemBridge {
   async capture(): Promise<SystemSelection> {
     if (!this.status.enabled) throw new Error('请先启用系统助手');
     const selection = await this.request('capture');
-    this.status.selection = selection; this.emit('selection', selection); return selection;
+    this.status.selection = selection; this.status.selectionState = 'selected'; this.status.selectionError = undefined;
+    this.emit('selection', selection); return selection;
+  }
+  async follow(following: boolean) {
+    if (!this.status.supported || this.status.following === following) return;
+    this.status.following = following;
+    // Each opening starts from the discussion reference until an external selection is observed.
+    this.status.selection = undefined; this.status.selectionState = undefined; this.status.selectionError = undefined;
+    this.emit('selection', undefined);
+    await this.request('follow', { following });
   }
   async pin(id: string): Promise<SystemSelection> {
     const selection = await this.request('pin', { id });

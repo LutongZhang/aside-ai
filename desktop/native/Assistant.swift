@@ -1,9 +1,11 @@
 import AppKit
 import ApplicationServices
+import Carbon
 
 // The helper keeps AX elements and native selection identities in memory.
 // A token from an earlier process never authorizes a write.
 struct Failure: Error { let message: String }
+struct EmptySelection: Error {}
 func fail(_ text: String) throws -> Never { throw Failure(message: text) }
 func attr(_ element: AXUIElement, _ name: String) -> CFTypeRef? {
     var value: CFTypeRef?
@@ -68,6 +70,7 @@ func webpageText(_ web: AXUIElement) -> String? {
 final class Assistant {
     var targets: [String: Target] = [:]
     var enabled = false
+    var following = false
     var last = ""
     var monitored: String?
     var pinned = Set<String>()
@@ -96,11 +99,17 @@ final class Assistant {
         guard let data = try? JSONSerialization.data(withJSONObject: object), var text = String(data: data, encoding: .utf8) else { return }
         text += "\n"; FileHandle.standardOutput.write(text.data(using: .utf8)!)
     }
-    func capture(office: Bool = true) throws -> [String: Any] {
+    func capture(monitoring: Bool = false) throws -> [String: Any] {
         guard let app = NSWorkspace.shared.frontmostApplication, app.processIdentifier != ownPID,
               app.processIdentifier != ProcessInfo.processInfo.processIdentifier else { try fail("请先回到原应用中选中文字，再打开助手") }
         let bundle = app.bundleIdentifier ?? ""
-        if office && officeBundles.contains(bundle) {
+        if officeBundles.contains(bundle) {
+            if monitoring {
+                let address = NSAppleEventDescriptor(bundleIdentifier: bundle)
+                guard AEDeterminePermissionToAutomateTarget(address.aeDesc, typeWildCard, typeWildCard, false) == noErr else {
+                    try fail("尚未获得 Office 自动化权限，请在原应用中按快捷键授权后重试")
+                }
+            }
             trackApplication()
             guard let file = try fileContext(), let selection = file["selection"] as? [String: Any] else { try fail("无法读取当前 Office 文档") }
             let id = UUID().uuidString
@@ -112,8 +121,9 @@ final class Assistant {
             return info
         }
         let trusted = AXIsProcessTrusted()
-        if !office && !trusted { try fail("辅助功能权限未授权") }
-        if trusted, office, let ready = prepareBrowser(app), ready.timeIntervalSinceNow > 0 {
+        if monitoring && !trusted { try fail("辅助功能权限未授权，无法跟随当前选区") }
+        if trusted, let ready = prepareBrowser(app), ready.timeIntervalSinceNow > 0 {
+            if monitoring { try fail("正在等待浏览器提供选区") }
             // Only the first explicit capture waits; monitoring keeps polling without blocking.
             Thread.sleep(forTimeInterval: max(0, ready.timeIntervalSinceNow))
             guard NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier else {
@@ -143,10 +153,13 @@ final class Assistant {
         var url: String?
         var webArea: AXUIElement?
         var writable = false
+        var selectionReadable = false
         do {
             guard !officeBundles.contains(bundle), let focused else { throw Failure(message: "未读取到选文") }
             guard string(focused, kAXSubroleAttribute) != kAXSecureTextFieldSubrole else { try fail("无法读取密码选区") }
-            text = string(focused, kAXSelectedTextAttribute)
+            if let selected = attr(focused, kAXSelectedTextAttribute) as? String {
+                text = selected; selectionReadable = true
+            }
             value = string(focused, kAXValueAttribute)
             var current: AXUIElement? = focused
             var visited = Set<CFHashCode>()
@@ -160,11 +173,14 @@ final class Assistant {
                     }
                 }
                 if let marker = attr(e, "AXSelectedTextMarkerRange"),
-                   let selected = parameter(e, "AXStringForTextMarkerRange", marker) as? String, !selected.isEmpty {
+                   let selected = parameter(e, "AXStringForTextMarkerRange", marker) as? String {
                     // Browser text markers locate selections spanning multiple DOM nodes.
                     text = selected
+                    selectionReadable = true
                     if bounds == nil { bounds = rectBounds(parameter(e, "AXBoundsForTextMarkerRange", marker)) }
-                } else if text.isEmpty { text = string(e, kAXSelectedTextAttribute) }
+                } else if text.isEmpty, let selected = attr(e, kAXSelectedTextAttribute) as? String {
+                    text = selected; selectionReadable = true
+                }
                 if string(e, kAXRoleAttribute) == kAXWindowRole { break }
                 current = element(attr(e, kAXParentAttribute))
             }
@@ -184,11 +200,14 @@ final class Assistant {
             label = adapter == "browser" ? "网页选区" : (app.localizedName ?? "应用") + " · 文字选区"
         } catch {
             // A missing text interface still permits an explicit window discussion.
-            if (error as? Failure)?.message == "无法读取密码选区" { throw error }
+            if monitoring || (error as? Failure)?.message == "无法读取密码选区" { throw error }
         }
         let hasText = !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         if !hasText {
-            guard office else { try fail("请先选中需要讨论的内容") }
+            if monitoring {
+                guard selectionReadable else { try fail("原应用未提供可读取的选区，无法确认当前引用") }
+                throw EmptySelection()
+            }
             writable = false
             label = "当前窗口"
         }
@@ -199,10 +218,10 @@ final class Assistant {
         if let bounds { info["bounds"] = bounds }
         if let url { info["url"] = url }
         // Monitoring only reads the selection; explicit opening captures the surrounding page.
-        if office, let webArea, let text = webpageText(webArea) {
+        if !monitoring, let webArea, let text = webpageText(webArea) {
             info["page"] = ["text": text, "capturedAt": info["capturedAt"]!]
         }
-        if office {
+        if !monitoring {
             info["window"] = try windowIdentity(app, window)
         }
         // Keep all discussion targets until quit; active discussions must not be evicted by monitoring.
@@ -299,6 +318,9 @@ final class Assistant {
             case "enable":
                 enabled = params["enabled"] as? Bool ?? false; ownPID = pid_t(params["pid"] as? Int ?? 0)
                 last = ""; result = ["trusted": AXIsProcessTrusted()]
+            case "follow":
+                following = params["following"] as? Bool ?? false
+                last = ""
             case "permission":
                 let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
                 result = ["trusted": AXIsProcessTrustedWithOptions(options)]
@@ -328,7 +350,11 @@ final class Assistant {
                 result = try refreshFile(target)
             case "pin":
                 guard let token = params["id"] as? String, var target = targets[token] else { try fail("选区已变化，请重新选择") }
-                // A bubble opens a monitored selection, which has not read the page yet.
+                // Freeze the surrounding page only when opening or sending a monitored selection.
+                if let web = target.webArea, let source = attr(web, "AXURL"),
+                   ((source as? URL)?.absoluteString ?? (source as? String)) != target.info["url"] as? String {
+                    try fail("网页已切换，请重新选择后发送")
+                }
                 if target.info["page"] == nil, let web = target.webArea,
                    let source = attr(web, "AXURL"),
                    ((source as? URL)?.absoluteString ?? (source as? String)) == target.info["url"] as? String,
@@ -355,27 +381,36 @@ final class Assistant {
     }
     func monitor() {
         trackApplication()
-        guard enabled else { return }
+        guard enabled && following else { return }
+        if let app = NSWorkspace.shared.frontmostApplication, app.processIdentifier == ownPID { return }
         // Do not show the action while the user is still dragging the selection.
         if NSEvent.pressedMouseButtons & 1 != 0 { return }
-        // Office capture is explicit: do not repeatedly trigger Automation dialogs in the background.
         do {
-            let info = try capture(office: false)
+            let info = try capture(monitoring: true)
             let token = info["id"] as! String
             let target = targets[token]!
             let identity = target.ax.map { CFHash($0) } ?? 0
             let geometry = info["bounds"] as? [String: Double] ?? [:]
-            let key = "\(info["bundleId"] ?? "")|\(info["document"] ?? "")|\(info["url"] ?? "")|\(info["text"] ?? "")|\(target.range.location):\(target.range.length)|\(identity)|\(target.value.hashValue)|\(geometry["x"] ?? 0):\(geometry["y"] ?? 0):\(geometry["width"] ?? 0):\(geometry["height"] ?? 0)"
+            let fileSelection = (info["file"] as? [String: Any])?["selection"] as? [String: Any] ?? [:]
+            let fileKey = String(data: try JSONSerialization.data(withJSONObject: fileSelection, options: .sortedKeys), encoding: .utf8) ?? ""
+            let key = "\(info["bundleId"] ?? "")|\(info["document"] ?? "")|\(info["url"] ?? "")|\(info["text"] ?? "")|\(fileKey)|\(target.range.location):\(target.range.length)|\(identity)|\(target.value.hashValue)|\(geometry["x"] ?? 0):\(geometry["y"] ?? 0):\(geometry["width"] ?? 0):\(geometry["height"] ?? 0)"
             if key != last {
                 if let previous = monitored, !pinned.contains(previous) { targets.removeValue(forKey: previous) }
-                monitored = token; last = key; output(["event": "selection", "selection": info])
+                monitored = token; last = key; output(["event": "selection", "selection": info, "selectionState": "selected"])
             }
             else { targets.removeValue(forKey: token) }
         } catch {
             if let app = NSWorkspace.shared.frontmostApplication, app.processIdentifier == ownPID { return }
-            if !last.isEmpty {
+            if error is EmptySelection {
+                if last == "empty" { return }
                 if let previous = monitored, !pinned.contains(previous) { targets.removeValue(forKey: previous) }
-                monitored = nil; last = ""; output(["event": "selection", "selection": NSNull()])
+                monitored = nil; last = "empty"
+                output(["event": "selection", "selection": NSNull(), "selectionState": "empty"])
+            } else {
+                let message = (error as? Failure)?.message ?? error.localizedDescription
+                if last == "unknown|\(message)" { return }
+                last = "unknown|\(message)"
+                output(["event": "selection", "selectionState": "unknown", "selectionError": message])
             }
         }
     }

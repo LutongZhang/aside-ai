@@ -88,8 +88,13 @@ export function SystemAssistant() {
   const modelName = snapshot ? snapshot.runtime.models.find(item => item.id === modelId)?.name || modelId || '默认模型' : '读取中…';
   const effort = snapshot?.state.preferences.effort;
   const effortName = snapshot ? ({ low: '低', medium: '中', high: '高', xhigh: '极高', max: '最高', minimal: '极低', none: '无' } as Record<string, string>)[effort ?? ''] ?? (effort || '默认') : '读取中…';
-  const visual = conversation?.systemTarget?.visual;
   const region = conversation?.systemTarget?.adapter === 'screenshot';
+  const following = !!status?.enabled && !!status.following && !region;
+  const live = following && status?.selectionState !== undefined;
+  const reference = live ? status.selection : conversation?.systemTarget;
+  const file = live ? reference?.file : conversation?.systemFile ?? reference?.file;
+  const visual = reference?.visual;
+  const unknown = following && status?.selectionState === 'unknown';
   const questions = visual
     ? ['解释这个界面', '这个报错是什么意思？', '接下来怎么做？', '总结当前内容']
     : ['这是谁？', '解释这段内容', '总结重点', '补充背景'];
@@ -132,7 +137,7 @@ export function SystemAssistant() {
         await saveDraft('', '');
       }
       const id = target.id;
-      await api.send({ id, text });
+      await api.send({ id, text, followSelection: true });
       if (localDrafts.current[id]?.trim() === text) await saveDraft(id, '');
     } catch (error: any) { setNotice(error.message); }
     finally { setSending(false); }
@@ -222,23 +227,26 @@ export function SystemAssistant() {
       clearTimeout(scrollTimer.current);
       scrollTimer.current = setTimeout(() => { void act(() => savePosition(id)); }, 250);
     }}>
-      {!status?.enabled && !region && <section className="system-onboarding"><h2>在你工作的地方，讨论。</h2><p>直接在下方提问；或启用系统助手，在原应用划选后按 {shortcutLabel(shortcuts.assistant)}，用方向键选择讨论、Enter 确认。按 {shortcutLabel(shortcuts.screenshot)} 截图，可标红框后提问。快捷键带入 Office 文件和选区，Codex 按你的要求直接编辑文档。</p><button className="primary" disabled={!api} onClick={() => api && void act(() => api.systemEnable(true))}>启用系统助手</button></section>}
-      {status?.enabled && !status.trusted && !conversation?.systemFile && !visual && <section className="system-onboarding"><h2>在原应用中使用助手</h2><p>Office 通过自动化权限读取完整文件和当前选区。其他文字应用需要辅助功能权限；读不到选文时，可通过屏幕录制权限提供原窗口截图。</p><button className="primary" onClick={() => api && void act(() => api.systemPermission())}>打开权限设置</button><button onClick={() => api && void act(() => api.systemRefresh())}>已授权，重新检查</button></section>}
-      {status?.enabled && status.trusted && !conversation && <section className="system-onboarding"><h2>直接提问，或在原文旁讨论。</h2><p>在原应用中按 <kbd>{shortcutLabel(shortcuts.assistant)}</kbd> 打开助手。网页选文提供正文；其他软件提供原窗口截图和可读文字，没有选文也可以提问。输入问题，或点选下方的问题再编辑，发送后开始回答。</p><p>Word、Excel、PPT 支持完整文件上下文和直接编辑；Excel 可选择空单元格、多区域或整行整列。</p></section>}
-      {conversation?.systemFile ? <section className="system-reference"><small>当前上下文</small><div><strong>{conversation.systemFile.app}</strong><span>{conversation.systemFile.selection.label}</span></div><small title={conversation.systemFile.path}>{conversation.systemFile.path}</small>{conversation.systemFile.selection.text && <blockquote>{conversation.systemFile.selection.text}</blockquote>}<div className="system-reference-footer"><small>快捷键更新 · 完整文件上下文 · 直接编辑</small></div></section> : conversation?.systemTarget && <section className="system-reference">
-        <small>当前上下文</small>
-        <div><strong>{conversation.systemTarget.app}</strong><span>{conversation.systemTarget.label}</span></div>
-        <small title={conversation.systemTarget.document}>{conversation.systemTarget.document}</small>
-        {conversation.systemTarget.url && <small title={conversation.systemTarget.url}>{conversation.systemTarget.url}</small>}
-        {conversation.systemTarget.text && <blockquote>{conversation.systemTarget.text}</blockquote>}
-        {visual && (preview?.id === conversation.id
+      {!status?.enabled && !region && <section className="system-onboarding"><h2>在你工作的地方，讨论。</h2><p>直接在下方提问；或启用系统助手，在原应用划选后按 {shortcutLabel(shortcuts.assistant)} 打开讨论。助手打开后，网页和 Office 选区会自动跟随。按 {shortcutLabel(shortcuts.screenshot)} 截图，可标红框后提问。</p><button className="primary" disabled={!api} onClick={() => api && void act(() => api.systemEnable(true))}>启用系统助手</button></section>}
+      {status?.enabled && !status.trusted && !file && !visual && <section className="system-onboarding"><h2>在原应用中使用助手</h2><p>Office 首次使用需按快捷键授予自动化权限，之后自动跟随。其他文字应用需要辅助功能权限；读不到选文时，可通过截图提供当前画面。</p><button className="primary" onClick={() => api && void act(() => api.systemPermission())}>打开权限设置</button><button onClick={() => api && void act(() => api.systemRefresh())}>已授权，重新检查</button></section>}
+      {status?.enabled && status.trusted && !conversation && <section className="system-onboarding"><h2>直接提问，或在原文旁讨论。</h2><p>在原应用中按 <kbd>{shortcutLabel(shortcuts.assistant)}</kbd> 打开助手。之后回到网页或 Office 选择内容，待发送引用会自动更新；点击助手输入问题会保留选区，发送后才开始回答。</p><p>Word、Excel、PPT 支持完整文件上下文和直接编辑；Excel 可选择空单元格、多区域或整行整列。</p></section>}
+      {file ? <section className="system-reference"><small>{unknown ? '上次引用 · 当前选区未确认' : '待发送引用'}</small><div><strong>{file.app}</strong><span>{file.selection.label}</span></div><small title={file.path}>{file.path}</small>{file.selection.text && <blockquote>{file.selection.text}</blockquote>}<div className="system-reference-footer"><small>选区自动跟随 · 完整文件上下文 · 发送后直接编辑</small></div></section> : reference && <section className="system-reference">
+        <small>{unknown ? '上次引用 · 当前选区未确认' : '待发送引用'}</small>
+        <div><strong>{reference.app}</strong><span>{reference.label}</span></div>
+        <small title={reference.document}>{reference.document}</small>
+        {reference.url && <small title={reference.url}>{reference.url}</small>}
+        {reference.text && <blockquote>{reference.text}</blockquote>}
+        {visual && conversation && (preview?.id === conversation.id
           ? preview.src ? <ScreenshotPreview key={conversation.id} src={preview.src} size={visual.size} focus={visual.focus}
             disabled={!api || sending || !!conversation.activeTurn} onBusy={setAnnotating} onError={setNotice}
             onChange={focus => api!.systemFocus({ id: conversation.id, focus })} /> : <p className="system-error">{preview.error}</p>
           : <small>正在读取截图…</small>)}
-        <small>{region ? `固定${visual?.scope === 'window' ? '原窗口' : '区域'}截图 · 发送后分析 · 快捷键更新` : visual ? `已捕获原窗口${visual.images.length > 1 ? '和选区近景' : ''} · 快捷键更新快照` : conversation.systemTarget.adapter === 'browser' ? conversation.systemTarget.page ? '已读取网页正文 · 快捷键更新 · 提问后按需查询' : '已保留选文 · 快捷键更新 · 提问后按需查询' : '快捷键更新选文 · 每条讨论独立保留历史'}</small>
+        <small>{region ? `固定${visual?.scope === 'window' ? '原窗口' : '区域'}截图 · 发送后分析 · 快捷键更新` : visual ? `已捕获原窗口${visual.images.length > 1 ? '和选区近景' : ''} · 选文自动跟随` : reference.adapter === 'browser' ? '选文自动跟随 · 发送时读取网页正文 · 提问后按需查询' : '选文自动跟随 · 发送时固定本轮引用'}</small>
         {visual && <small>截图时间：{new Date(visual.capturedAt).toLocaleString()}{visual.filePath ? ' · 已识别原文件' : ''}</small>}
       </section>}
+      {live && status.selectionState === 'empty' && <p className="system-reference">当前未选中文字，下一次发送不附带选区。</p>}
+      {unknown && <p className="system-error">{status.selectionError}。请回到原应用重新选择，或按截图快捷键带入画面。</p>}
+      {conversation?.activeTurn && following && <small>本轮继续使用发送时的引用；选区变化仅用于下一轮，追加指令沿用本轮引用。</small>}
       {conversation?.messages.map(message => {
         const tools = conversation.tools.filter(tool => tool.turnId === message.turnId);
         return <article className={`system-message ${message.role}`} key={message.id}>
@@ -251,7 +259,7 @@ export function SystemAssistant() {
         <SystemProposalCard conversation={conversation} message={message} onError={setNotice} />
         {message.role === 'assistant' && <>
           <AsyncQuestions conversationId={conversation.id} message={message} disabled={!api || !ready || annotating}
-            onSend={input => api!.send(input)} />
+            onSend={input => api!.send({ ...input, followSelection: true })} />
           <PlanProgress tools={tools} />
           {tools.length > 0 && <button className="system-tool-activity" onClick={() => setToolDrawer({ title: '工具执行详情', tools })}><Icon name="terminal" size={13} /> {tools.length} 项工具活动</button>}
         </>}
@@ -273,13 +281,13 @@ export function SystemAssistant() {
     <form className="system-composer" onSubmit={event => {
       event.preventDefault(); void send();
     }}>
-      {(conversation?.systemTarget?.adapter === 'browser' || visual) && <div className="system-questions" aria-label="问题选项">
+      {(reference?.adapter === 'browser' || visual) && <div className="system-questions" aria-label="问题选项">
         {questions.map(question => <button type="button" key={question} disabled={!api || sending} onClick={() => {
           if (api) void act(() => saveDraft(draftId, question));
           composer.current?.focus();
         }}>{question}</button>)}
       </div>}
-      <textarea ref={composer} aria-label="向 Aside 提问" placeholder={conversation?.systemTarget?.adapter === 'browser' || visual ? '想问什么？也可以点选问题后编辑…' : '直接提问，或说说你想怎样修改…'} value={drafts[draftId] ?? ''} disabled={!api || sending}
+      <textarea ref={composer} aria-label="向 Aside 提问" placeholder={reference?.adapter === 'browser' || visual ? '想问什么？也可以点选问题后编辑…' : '直接提问，或说说你想怎样修改…'} value={drafts[draftId] ?? ''} disabled={!api || sending}
       onKeyDown={event => {
         if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
           event.preventDefault(); event.currentTarget.form?.requestSubmit();
@@ -290,7 +298,7 @@ export function SystemAssistant() {
       }} />
       <div className="system-composer-controls">{conversation && <AccessMenu key={conversation.id} conversation={conversation} disabled={!api}
         onChange={mode => api!.access({ id: conversation.id, mode })} onError={setNotice} />}
-        <small>{conversation?.activeTurn === 'preparing' ? '正在准备任务…' : conversation?.activeTurn ? 'Enter 追加指令 · Shift+Enter 换行' : conversation?.systemFile ? '直接修改上下文文件 · Enter 发送' : conversation?.systemTarget?.writable ? '建议由你确认后应用' : 'Enter 发送 · Shift+Enter 换行'}</small>{conversation?.activeTurn && <button type="button" onClick={() => api && void act(() => api.interrupt(conversation.id))}>停止</button>}<button className="primary" disabled={!ready || sending || annotating || conversation?.activeTurn === 'preparing' || !drafts[draftId]?.trim()}>{conversation?.activeTurn ? '追加指令' : '发送'}</button></div>
+        <small>{conversation?.activeTurn === 'preparing' ? '正在准备任务…' : conversation?.activeTurn ? 'Enter 追加指令 · Shift+Enter 换行' : file ? '直接修改上下文文件 · Enter 发送' : reference?.writable ? '建议由你确认后应用' : 'Enter 发送 · Shift+Enter 换行'}</small>{conversation?.activeTurn && <button type="button" onClick={() => api && void act(() => api.interrupt(conversation.id))}>停止</button>}<button className="primary" disabled={!ready || sending || annotating || conversation?.activeTurn === 'preparing' || (unknown && !conversation?.activeTurn) || !drafts[draftId]?.trim()}>{conversation?.activeTurn ? '追加指令' : '发送'}</button></div>
     </form>
     {toolDrawer && <ToolDetails title={toolDrawer.title} tools={toolDrawer.tools.map(tool => snapshot?.state.conversations.flatMap(item => item.tools).find(item => item.id === tool.id) ?? tool)} onClose={() => setToolDrawer(undefined)} />}
     {settings && <div className="modal-backdrop" onMouseDown={event => { if (event.target === event.currentTarget) setSettings(false); }}>

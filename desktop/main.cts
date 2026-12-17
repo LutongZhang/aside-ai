@@ -143,8 +143,17 @@ async function showPanel(id?: string) {
     });
     panel.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
     secureWindow(panel);
+    const follow = (visible: boolean) => { void system.follow(system.status.enabled && visible).catch(error => {
+      system.status.selectionState = 'unknown'; system.status.selectionError = error.message;
+      broadcast({ type: 'system-status', system: system.status });
+    }); };
+    // Electron can emit visibility events before isVisible()/isMinimized() update.
+    panel.on('show', () => follow(!panel?.isMinimized()));
+    panel.on('hide', () => follow(false));
+    panel.on('minimize', () => follow(false));
+    panel.on('restore', () => follow(true));
     panel.on('close', event => { if (!closing) { event.preventDefault(); panel?.hide(); } });
-    panel.on('closed', () => { panel = undefined; });
+    panel.on('closed', () => { panel = undefined; follow(false); });
     loadSurface(panel, 'assistant');
   }
   bubble?.hide();
@@ -155,6 +164,7 @@ async function showPanel(id?: string) {
     const area = screen.getDisplayNearestPoint({ x: Math.round(point.x), y: Math.round(point.y) }).workArea;
     panel.setPosition(Math.round(area.x + Math.max(0, area.width - panel.getBounds().width - 16)), area.y + 16);
   }
+  if (panel.isMinimized()) panel.restore();
   panel.show();
   panel.focus();
   if (panelId) panel.webContents.send('aside:event', { type: 'system-discussion', id: panelId });
@@ -351,6 +361,7 @@ function showSelectionChoice(selection: SystemSelection) {
 }
 async function enableSystem(enabled: boolean) {
   const status = await system.enable(enabled);
+  await system.follow(status.enabled && !!panel?.isVisible() && !panel.isMinimized());
   await shortcuts.setAssistantEnabled(status.enabled);
   if (!enabled) { bubble?.hide(); panel?.hide(); }
   service.publish(); return status;

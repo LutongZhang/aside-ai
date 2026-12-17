@@ -6,6 +6,12 @@ A macOS desktop Agent assistant for conversations alongside your work. Ask about
 a selected paragraph, edit an open Word/Excel/PowerPoint file, or annotate a
 window screenshot and discuss it.
 
+While the assistant is open, stable webpage and Office selections automatically
+update the next message's reference. Sending freezes that turn's context;
+selection changes affect the next turn, and added instructions keep the running
+turn's reference. Following never starts a model task. Screenshots and red boxes
+stay fixed until you capture again.
+
 Aside connects to your locally installed `codex app-server` over stdio JSON-RPC.
 It reuses Codex authentication, tools and approval handling, and supports Codex,
 DeepSeek, Qwen, GLM, Kimi and custom Responses API providers.

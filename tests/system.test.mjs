@@ -197,6 +197,89 @@ test('different webpage selections keep per-turn references and the same thread;
     if (oldLog) process.env.FAKE_RPC_LOG = oldLog; else delete process.env.FAKE_RPC_LOG;
   }
 }));
+test('automatic following freezes before async pin, keeps steering on the original reference and preserves history', () => fixture(async ({ directory, service, bridge }) => {
+  const oldLog = process.env.FAKE_RPC_LOG;
+  process.env.FAKE_RPC_LOG = join(directory, 'follow-rpc.jsonl');
+  const a = { ...target('follow-a'), adapter: 'browser', writable: false, text: '第一段', url: 'https://example.com/a' };
+  const b = { ...a, id: 'follow-b', text: '第二段', url: 'https://example.com/b' };
+  const pinned = [];
+  bridge.status.following = true; bridge.status.selectionState = 'selected'; bridge.status.selection = a;
+  bridge.pin = async id => {
+    pinned.push(id);
+    // The next monitor event can arrive while enrichment is pending.
+    bridge.status.selection = b;
+    return { ...(id === a.id ? a : b), page: { text: id === a.id ? '第一篇正文' : '第二篇正文', capturedAt: 2 } };
+  };
+  try {
+    await service.connect(resolve('tests/fake-codex.mjs'));
+    const item = await service.createSystemDiscussion();
+    assert.equal(item.messages.length, 0);
+    await service.send({ id: item.id, text: 'WAIT', followSelection: true });
+    const thread = item.threadId;
+    bridge.status.selectionState = 'unknown'; bridge.status.selectionError = '读取失败';
+    await service.send({ id: item.id, text: '继续第一段', followSelection: true }); await waitTurn(service, item);
+    assert.deepEqual(item.messages.filter(message => message.role === 'user').map(message => message.systemTarget.text), [a.text, a.text]);
+    assert.deepEqual(pinned, [a.id]);
+    bridge.status.selectionState = 'selected'; bridge.status.selectionError = undefined;
+    await service.send({ id: item.id, text: '解释第二段', followSelection: true }); await waitTurn(service, item);
+    assert.equal(item.threadId, thread);
+    assert.deepEqual(pinned, [a.id, b.id]);
+    assert.deepEqual(item.messages.filter(message => message.role === 'user').map(message => message.systemTarget.text), [a.text, a.text, b.text]);
+    const starts = (await readFile(process.env.FAKE_RPC_LOG, 'utf8')).trim().split('\n').map(JSON.parse).filter(item => item.method === 'turn/start');
+    assert.deepEqual(starts.map(item => JSON.parse(item.params.input[0].text).immutableReference.page.text), ['第一篇正文', '第二篇正文']);
+    await service.store.save();
+    const reload = new Store(directory); await reload.load();
+    assert.deepEqual(reload.state.conversations.find(value => value.id === item.id).messages.filter(value => value.role === 'user').map(value => value.systemTarget.text), [a.text, a.text, b.text]);
+  } finally { if (oldLog) process.env.FAKE_RPC_LOG = oldLog; else delete process.env.FAKE_RPC_LOG; }
+}));
+test('unknown selection blocks stale sends; confirmed empty removes the old reference and pin failures can retry', () => fixture(async ({ directory, service, bridge }) => {
+  const oldLog = process.env.FAKE_RPC_LOG;
+  process.env.FAKE_RPC_LOG = join(directory, 'follow-errors.jsonl');
+  const reference = { ...target('follow-error'), adapter: 'browser', writable: false };
+  bridge.status.following = true; bridge.status.selection = reference;
+  try {
+    await service.connect(resolve('tests/fake-codex.mjs'));
+    const item = await service.createSystemDiscussion(reference);
+    bridge.status.selectionState = 'unknown'; bridge.status.selectionError = '辅助功能读取失败';
+    await assert.rejects(service.send({ id: item.id, text: '解释', followSelection: true }), /当前选区未确认/);
+    assert.equal(item.messages.length, 0);
+    bridge.status.selectionState = 'selected';
+    bridge.pin = async () => { throw new Error('网页已切换'); };
+    await assert.rejects(service.send({ id: item.id, text: '解释', followSelection: true }), /网页已切换/);
+    assert.equal(item.activeTurn, undefined);
+    bridge.pin = async () => reference;
+    await service.send({ id: item.id, text: '重试', followSelection: true }); await waitTurn(service, item);
+    assert.equal(item.error, undefined);
+    bridge.status.selectionState = 'empty'; bridge.status.selection = undefined;
+    await service.send({ id: item.id, text: '独立问题', followSelection: true }); await waitTurn(service, item);
+    assert.equal(item.systemTarget, undefined);
+    assert.equal(item.systemFile, undefined);
+    assert.equal(item.messages.filter(value => value.role === 'user').at(-1).systemTarget, undefined);
+    const starts = (await readFile(process.env.FAKE_RPC_LOG, 'utf8')).trim().split('\n').map(JSON.parse).filter(item => item.method === 'turn/start');
+    assert.equal(starts.length, 2);
+    assert.equal(starts[1].params.outputSchema, undefined);
+  } finally { if (oldLog) process.env.FAKE_RPC_LOG = oldLog; else delete process.env.FAKE_RPC_LOG; }
+}));
+test('automatic following never replaces a fixed screenshot or its focus, even when live selection is unknown', () => fixture(async ({ directory, service, bridge }) => {
+  const { PNG } = require('pngjs');
+  const path = join(directory, 'fixed.png');
+  const png = new PNG({ width: 30, height: 30 }); png.data.fill(255);
+  await writeFile(path, PNG.sync.write(png));
+  const reference = { ...target('fixed'), adapter: 'screenshot', writable: false, text: '',
+    visual: { images: [path], capturedAt: 1, scope: 'region', size: { width: 30, height: 30 }, focus: [{ x: 2, y: 2, width: 10, height: 10 }] } };
+  await service.connect(resolve('tests/fake-codex.mjs'));
+  const item = await service.createSystemDiscussion(reference);
+  bridge.status.following = true; bridge.status.selectionState = 'unknown'; bridge.status.selectionError = '读不到新网页';
+  bridge.status.selection = { ...target('unrelated'), adapter: 'browser', text: '另一篇文章' };
+  bridge.pin = async () => { assert.fail('Screenshot must not pin a live selection'); };
+  await service.send({ id: item.id, text: '解释红框', followSelection: true }); await waitTurn(service, item);
+  assert.equal(item.error, undefined);
+  const user = item.messages.find(value => value.role === 'user');
+  assert.equal(user.systemTarget.id, reference.id);
+  assert.deepEqual(user.systemTarget.visual.focus, reference.visual.focus);
+  assert.equal(user.images[0], path);
+  assert.equal(item.systemTarget.id, reference.id);
+}));
 test('explicit continuation never creates a replacement on missing, busy or failed-save targets', () => fixture(async ({ service, store }) => {
   const a = { ...target(), adapter: 'browser', writable: false };
   const item = await service.createSystemDiscussion(a);
@@ -488,6 +571,24 @@ test('saving Office preserves the exact shortcut selection even if the current s
   await service.send({ id: conversation.id, text: '解释' }); await waitTurn(service, conversation);
   assert.match(conversation.messages.at(-1).text, /\$G\$2/);
 }, 'docx'));
+test('automatic Office following reads no file on selection changes and sends the frozen Excel range', () => fileFixture(async ({ service, bridge, file, captured }) => {
+  const item = await service.createSystemDiscussion(officeTarget(file));
+  const original = structuredClone(item.systemFile);
+  file.selection.ranges = ['$H$9']; file.selection.label = '数据!H9';
+  bridge.status.following = true; bridge.status.selectionState = 'selected';
+  bridge.status.selection = officeTarget(file);
+  bridge.pin = async () => {
+    const result = structuredClone(bridge.status.selection);
+    bridge.status.selection = officeTarget({ ...file, selection: { ...file.selection, ranges: ['$J$3'] } });
+    return result;
+  };
+  assert.deepEqual(captured, []);
+  assert.deepEqual(item.systemFile, original);
+  await service.send({ id: item.id, text: '解释新选区', followSelection: true }); await waitTurn(service, item);
+  assert.deepEqual(item.messages.find(value => value.role === 'user').systemFile.selection.ranges, ['$H$9']);
+  assert.deepEqual(item.systemFile.selection.ranges, ['$H$9']);
+  assert.deepEqual(captured, []);
+}));
 test('follow-ups ignore the foreground file; a shortcut updates the same thread and survives restart', () => fileFixture(async ({ directory, service, file, bridge, captured }) => {
   const conversation = await service.createSystemDiscussion(officeTarget(file));
   await service.send({ id: conversation.id, text: '解释' }); await waitTurn(service, conversation);
@@ -609,7 +710,7 @@ test('document directory writer stays locked until Office refresh finishes; fail
   bridge.refreshFile = async () => { entered(); return new Promise(resolve => { release = () => resolve({ status: 'refreshed' }); }); };
   await service.send({ id: first.id, text: 'EDIT:修改' }); await refreshing;
   await assert.rejects(service.send({ id: second.id, text: '解释' }), /已有修改任务/);
-  await assert.rejects(service.createSystemDiscussion(officeTarget(file), second.id), /已有修改任务/);
+  assert.equal((await service.createSystemDiscussion(officeTarget(file), second.id)).id, second.id);
   assert.ok(first.activeTurn);
   release(); await waitTurn(service, first);
   bridge.refreshFile = async () => ({ status: 'refreshed' });
@@ -619,19 +720,19 @@ test('document directory writer stays locked until Office refresh finishes; fail
   assert.equal(first.error, undefined);
 }, 'docx'));
 test('capture or save failure never submits a generic turn, and retry succeeds', () => fileFixture(async ({ service, bridge, file, directory }) => {
-  const conversation = await service.createSystemDiscussion();
+  const conversation = await service.createSystemDiscussion(officeTarget(file));
   bridge.fileContext = async () => { throw new Error('自动化权限不足'); };
-  await assert.rejects(service.createSystemDiscussion(officeTarget(file), conversation.id), /权限/);
+  await assert.rejects(service.send({ id: conversation.id, text: '解释' }), /权限/);
   let requests = (await readFile(join(directory, 'rpc.jsonl'), 'utf8')).trim().split('\n').map(JSON.parse);
   assert.equal(requests.some(item => item.method === 'turn/start'), false);
   bridge.fileContext = async (_target, save) => { if (save) throw new Error('Office 未保存当前修改'); return file; };
-  await assert.rejects(service.createSystemDiscussion(officeTarget(file), conversation.id), /未保存/);
+  await assert.rejects(service.send({ id: conversation.id, text: '解释' }), /未保存/);
   bridge.fileContext = async () => ({ ...file, path: '/tmp/other.xlsx' });
-  await assert.rejects(service.createSystemDiscussion(officeTarget(file), conversation.id), /文档已切换/);
+  await assert.rejects(service.send({ id: conversation.id, text: '解释' }), /身份已变化/);
   bridge.fileContext = async () => ({ ...file, bundleId: 'com.microsoft.Excel' });
-  await assert.rejects(service.createSystemDiscussion(officeTarget(file), conversation.id), /文档已切换/);
-  assert.equal(conversation.systemTarget, undefined);
-  assert.equal(conversation.systemFile, undefined);
+  await assert.rejects(service.send({ id: conversation.id, text: '解释' }), /身份已变化/);
+  assert.equal(conversation.systemTarget.file.path, file.path);
+  assert.equal(conversation.messages.length, 0);
   bridge.fileContext = async () => file;
   await service.createSystemDiscussion(officeTarget(file), conversation.id);
   await service.send({ id: conversation.id, text: '解释' }); await waitTurn(service, conversation);

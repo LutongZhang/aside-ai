@@ -77,7 +77,7 @@ export type Runtime = {
   models: { id: string; name: string; efforts: string[]; defaultEffort: string; images: boolean }[];
 };
 export type Snapshot = { state: State; runtime: Runtime; pending: PendingRequest[]; terminal?: { workspaceId: string; output: string; running: boolean }; system?: SystemStatus; shortcuts?: ShortcutStatus; deliveryId?: number };
-export type SendInput = { id: string; text: string; images?: string[]; regenerate?: string; answerMessageId?: string };
+export type SendInput = { id: string; text: string; images?: string[]; regenerate?: string; answerMessageId?: string; followSelection?: boolean };
 export type CommentInput = { parentId: string; answerId: string; quote: string; anchors: Anchor[] };
 export type DeletedComment = { id: string; proposalIds: string[] };
 export type DeletedConversation = DeletedComment & { conversationIds: string[]; messageIds: string[] };

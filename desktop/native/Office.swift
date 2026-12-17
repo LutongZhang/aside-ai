@@ -24,6 +24,23 @@ extension Assistant {
     }
 
     func fileContext(_ target: [String: Any]? = nil, save: Bool = false) throws -> [String: Any]? {
+        if save, let target {
+            guard let bundle = target["bundleId"] as? String, let path = target["path"] as? String,
+                  ["com.microsoft.Word", "com.microsoft.Powerpoint"].contains(bundle) else { try fail("文档保存参数无效") }
+            guard let live = try officeWindowPath(path, bundle: bundle) else { try fail("本轮文档已关闭或路径已变化，请重新选择") }
+            let identity = bundle == "com.microsoft.Word" ? "posix full name" : "full name"
+            let collection = bundle == "com.microsoft.Word" ? "documents" : "presentations"
+            _ = try script("""
+            tell application id \(quoted(bundle))
+                set matches to every \(collection) whose \(identity) is \(quoted(live))
+                if (count matches) is not 1 then error "文档窗口身份不明确"
+                set d to item 1 of matches
+                save d
+                if not (saved of d) then error "Office 未保存当前修改，请先保存后重试"
+            end tell
+            """)
+            return target
+        }
         trackApplication()
         let recent = lastExternal.flatMap { NSRunningApplication(processIdentifier: $0) }
         let bundle = (recent?.bundleIdentifier).flatMap { officeBundles.contains($0) ? $0 : nil }
@@ -31,7 +48,6 @@ extension Assistant {
         guard let bundle, officeBundles.contains(bundle) else { return nil }
         guard let running = NSRunningApplication.runningApplications(withBundleIdentifier: bundle).first,
               !running.isTerminated else { try fail("原 Office 应用已关闭，请打开文档后重试") }
-        let expected = save ? target?["path"] as? String : nil
         var path = "", format = "", selection: [String: Any] = [:]
         switch bundle {
         case "com.microsoft.Word":
@@ -123,21 +139,6 @@ extension Assistant {
                          "text": data.atIndex(5)?.stringValue ?? ""]
             if let offset = Int(data.atIndex(6)?.stringValue ?? "") { selection["offset"] = offset }
             if let length = Int(data.atIndex(7)?.stringValue ?? "") { selection["length"] = length }
-        }
-        if save && bundle != "com.microsoft.Excel" {
-            guard let expected, try officePath(expected, format: format) == path else { try fail("当前文档已切换，本次未发送，请重试") }
-            let identity = bundle == "com.microsoft.Word" ? "posix full name" : "full name"
-            let collection = bundle == "com.microsoft.Word" ? "documents" : "presentations"
-            guard let live = try officeWindowPath(path, bundle: bundle) else { try fail("当前文档已关闭或路径已变化") }
-            _ = try script("""
-            tell application id \(quoted(bundle))
-                set matches to every \(collection) whose \(identity) is \(quoted(live))
-                if (count matches) is not 1 then error "当前文档已关闭或路径已变化"
-                set d to item 1 of matches
-                save d
-                if not (saved of d) then error "Office 未保存当前修改，请先保存后重试"
-            end tell
-            """)
         }
         return ["path": path, "format": format, "app": running.localizedName ?? bundle, "bundleId": bundle,
                 "selection": selection, "capturedAt": Date().timeIntervalSince1970 * 1000]
