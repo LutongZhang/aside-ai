@@ -13,6 +13,7 @@ dependency-audit.json
 .icon-deps/
 desktop/Aside.iconset/
 *.tsbuildinfo
+__pycache__/
 .DS_Store
 
 # AI 工作过程产生的杂项文件

@@ -2,7 +2,6 @@
 import { createInterface } from 'node:readline';
 import { appendFileSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { strFromU8, strToU8, unzipSync, zipSync } from 'fflate';
 if (process.argv.includes('--version')) { console.log('codex-cli 0.142.0'); process.exit(0); }
 const override = key => {
   const value = process.argv.find(arg => arg.startsWith(`${key}=`));
@@ -15,6 +14,12 @@ if (modelCatalog && process.env.FAKE_RPC_LOG) appendFileSync(process.env.FAKE_RP
 const send = message => process.stdout.write(JSON.stringify(message) + '\n');
 const lockDirectory = process.env.FAKE_RPC_LOG && join(dirname(process.env.FAKE_RPC_LOG), 'thread-locks');
 const threads = new Set();
+const permissions = params => ({
+  approvalPolicy: params.approvalPolicy ?? 'on-request', approvalsReviewer: params.approvalsReviewer ?? 'user',
+  sandbox: params.sandbox === 'danger-full-access' ? { type: 'dangerFullAccess' }
+    : params.sandbox === 'workspace-write' ? { type: 'workspaceWrite', writableRoots: [], networkAccess: false, excludeTmpdirEnvVar: false, excludeSlashTmp: false }
+      : { type: 'readOnly', networkAccess: false }
+});
 function claimThread(threadId, requestId) {
   if (threads.has(threadId)) return true;
   if (lockDirectory) {
@@ -82,10 +87,10 @@ createInterface({ input: process.stdin }).on('line', line => {
   else if (method === 'config/read') reply({ config: { model: override('model') ?? 'test-model', model_provider: provider ?? 'openai', mcp_servers: { external: { enabled: true } } } });
   else if (method === 'thread/start') {
     const threadId = `thread-${process.pid}-${++count}`;
-    if (claimThread(threadId, id)) reply({ thread: { id: threadId, turns: [] } });
+    if (claimThread(threadId, id)) reply({ thread: { id: threadId, turns: [] }, ...permissions(params) });
   }
   else if (method === 'thread/resume') {
-    if (claimThread(params.threadId, id)) reply({ thread: { id: params.threadId, turns: [] } });
+    if (claimThread(params.threadId, id)) reply({ thread: { id: params.threadId, turns: [] }, ...permissions(params) });
   }
   else if (method === 'thread/unsubscribe') {
     if (!threads.has(params.threadId)) { reply({ status: 'notLoaded' }); return; }
@@ -112,20 +117,14 @@ createInterface({ input: process.stdin }).on('line', line => {
       return;
     }
     const direct = task.startsWith('{') ? JSON.parse(task) : undefined;
-    if (direct?.kind === 'Aside direct Office editing') {
+    if (direct?.kind === 'Aside direct Office editing' || direct?.kind === 'Aside live Excel editing') {
       reply({ turn: { id: turnId, status: 'inProgress', items: [] } });
       send({ method: 'turn/started', params: { threadId, turn: { id: turnId } } });
       if (direct.task === 'WAIT') return;
-      const bytes = readFileSync(direct.document.path);
+      const live = direct.kind === 'Aside live Excel editing';
+      const bytes = live ? Buffer.from(direct.document.path) : readFileSync(direct.document.path);
       const previous = bytes[0] === 0x50 && bytes[1] === 0x4b ? 'Office 完整文件' : bytes.toString('utf8');
-      if (direct.task.startsWith('EDIT:')) writeFileSync(direct.document.path, previous + direct.task.slice(5));
-      if (direct.task === 'EDIT_XLSX' || direct.task === 'EDIT_XLSX_LAYOUT') {
-        const files = unzipSync(bytes), name = 'xl/worksheets/sheet1.xml', source = strFromU8(files[name]);
-        files[name] = strToU8(direct.task === 'EDIT_XLSX'
-          ? source.replace('<c r="A2" t="str"><v>旧值</v></c>', '<c r="A2" t="str"><v>新值</v></c>')
-          : source.replace('<row r="2"', '<row ht="30" customHeight="1" r="2"'));
-        writeFileSync(direct.document.path, zipSync(files));
-      }
+      if (!live && direct.task.startsWith('EDIT:')) writeFileSync(direct.document.path, previous + direct.task.slice(5));
       const text = `完整文件：${previous}；当前选区：${direct.document.selection.ranges?.join(',') ?? direct.document.selection.label}`;
       send({ method: 'item/completed', params: { threadId, turnId, item: { type: 'agentMessage', id: itemId, text } } });
       send({ method: 'turn/completed', params: { threadId, turn: { id: turnId, status: direct.task === 'FAIL' ? 'failed' : 'completed', error: direct.task === 'FAIL' ? { message: 'injected file turn failure' } : undefined } } });
@@ -156,6 +155,12 @@ createInterface({ input: process.stdin }).on('line', line => {
     }
     reply({ turn: { id: turnId, status: 'inProgress', items: [] } });
     send({ method: 'turn/started', params: { threadId, turn: { id: turnId } } });
+    if (task === 'ASYNC_QUESTION_IDLE' || task === 'ASYNC_QUESTION_ACTIVE') {
+      send({ method: 'item/completed', params: { threadId, turnId, item: { type: 'agentMessage', id: itemId,
+        text: '请选择颜色', delivery: 'async', questions: [{ title: '颜色', options: ['蓝色', '绿色'] }, { title: '备注', options: null }] } } });
+      if (task === 'ASYNC_QUESTION_IDLE') send({ method: 'turn/completed', params: { threadId, turn: { id: turnId, status: 'completed' } } });
+      return;
+    }
     if (task.includes('WAIT_TOOL')) {
       send({ method: 'item/started', params: { threadId, turnId, item: { id: 'command-' + turnId, type: 'commandExecution', command: 'long command', status: 'inProgress' } } });
       send({ method: 'item/commandExecution/outputDelta', params: { threadId, turnId, itemId: 'command-' + turnId, delta: 'partial output\n' } });
@@ -199,6 +204,14 @@ createInterface({ input: process.stdin }).on('line', line => {
     send({ method: 'item/agentMessage/delta', params: { threadId, turnId, itemId, delta: 'Second paragraph.' } });
     send({ method: 'item/completed', params: { threadId, turnId, item: { type: 'agentMessage', id: itemId, text: 'First paragraph.\n\nSecond paragraph.' } } });
     send({ method: 'turn/completed', params: { threadId, turn: { id: turnId, status: 'completed' } } });
+  } else if (method === 'turn/steer') {
+    if (params.input[0].text.includes('FAIL_STEER')) {
+      send({ id, error: { code: -32000, message: 'injected steer rejection' } }); return;
+    }
+    reply({ turnId: params.expectedTurnId });
+    send({ method: 'item/completed', params: { threadId: params.threadId, turnId: params.expectedTurnId,
+      item: { type: 'agentMessage', id: `steer-answer-${params.clientUserMessageId}`, text: params.input[0].text } } });
+    send({ method: 'turn/completed', params: { threadId: params.threadId, turn: { id: params.expectedTurnId, status: 'completed' } } });
   } else if (method === 'turn/interrupt') {
     reply({});
     send({ method: 'turn/completed', params: { threadId: params.threadId, turn: { id: params.turnId, status: 'interrupted' } } });

@@ -1,6 +1,13 @@
 import { contextBridge, ipcRenderer } from 'electron';
-import type { DesktopAPI, DesktopEvent } from '../shared/models.js';
+import type { DesktopAPI, DesktopEvent, Snapshot } from '../shared/models.js';
 const invoke = (method: string, input?: unknown) => ipcRenderer.invoke(`aside:${method}`, input);
+const listeners = new Set<(event: DesktopEvent) => void>();
+let latestSnapshot: Snapshot | undefined;
+// The main process can finish loading before React subscribes.
+ipcRenderer.on('aside:event', (_event, value: DesktopEvent) => {
+  if (value.type === 'snapshot') latestSnapshot = value.snapshot;
+  for (const listener of listeners) listener(value);
+});
 const uiState = (content?: string): string | null => {
   const result = ipcRenderer.sendSync('aside:uiState', content);
   if (result.error) throw new Error(result.error);
@@ -10,6 +17,8 @@ const api: DesktopAPI = {
   loadUI: () => uiState(),
   saveUI: content => { uiState(content); },
   snapshot: () => invoke('snapshot'),
+  snapshotAck: id => ipcRenderer.send('aside:snapshotAck', id),
+  toolOutputs: ids => invoke('toolOutputs', ids),
   connect: path => invoke('connect', path),
   configureProvider: input => invoke('configureProvider', input),
   testProvider: () => invoke('testProvider'),
@@ -25,29 +34,31 @@ const api: DesktopAPI = {
   systemPermission: () => invoke('systemPermission'),
   systemRefresh: () => invoke('systemRefresh'),
   systemCapture: () => invoke('systemCapture'),
-  systemScreenshot: () => invoke('systemScreenshot'),
+  systemScreenshot: input => invoke('systemScreenshot', input),
   screenshotSnapshot: () => invoke('screenshotSnapshot'),
   screenshotCommit: input => invoke('screenshotCommit', input),
   screenshotCancel: () => invoke('screenshotCancel'),
   systemFocus: input => invoke('systemFocus', input),
-  systemImage: id => invoke('systemImage', id),
+  systemImage: input => invoke('systemImage', input),
   systemCreate: () => invoke('systemCreate'),
-  systemDiscuss: id => invoke('systemDiscuss', id),
+  systemDiscuss: input => invoke('systemDiscuss', input),
+  systemChoiceHide: () => invoke('systemChoiceHide'),
   systemShow: id => invoke('systemShow', id),
   systemHide: () => invoke('systemHide'),
   systemDraft: input => invoke('systemDraft', input),
   systemView: input => invoke('systemView', input),
   systemDirectory: () => invoke('systemDirectory'),
   systemDirectoryHide: () => invoke('systemDirectoryHide'),
-  systemReturn: id => invoke('systemReturn', id),
   showMain: () => invoke('showMain'),
   applySystemProposal: input => invoke('applySystemProposal', input),
+  refreshSystemFile: input => invoke('refreshSystemFile', input),
   createDocumentComment: input => invoke('createDocumentComment', input),
   applyDocumentProposal: input => invoke('applyDocumentProposal', input),
   restoreDocument: input => invoke('restoreDocument', input),
   deleteComment: id => invoke('deleteComment', id),
   deleteConversation: id => invoke('deleteConversation', id),
   send: input => invoke('send', input),
+  access: input => invoke('access', input),
   applyRewrite: input => invoke('applyRewrite', input),
   restoreAnswer: input => invoke('restoreAnswer', input),
   interrupt: id => invoke('interrupt', id),
@@ -64,9 +75,10 @@ const api: DesktopAPI = {
   exportConversation: id => invoke('exportConversation', id),
   openExternal: url => invoke('openExternal', url),
   subscribe: listener => {
-    const handler = (_event: unknown, value: DesktopEvent) => listener(value);
-    ipcRenderer.on('aside:event', handler);
-    return () => { ipcRenderer.removeListener('aside:event', handler); };
+    listeners.add(listener);
+    if (latestSnapshot) listener({ type: 'snapshot', snapshot: latestSnapshot });
+    ipcRenderer.send('aside:state-request');
+    return () => { listeners.delete(listener); };
   }
 };
 contextBridge.exposeInMainWorld('aside', api);

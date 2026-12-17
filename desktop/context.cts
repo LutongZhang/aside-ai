@@ -45,30 +45,3 @@ export function mainInput(parent: Conversation, question: string) {
     note: '这些是用户已采用的回答当前版本，优先于历史中的旧正文；本次 task 是用户指令。', task: question
   }) : question;
 }
-
-export function readOnlyOverrides(config: Record<string, any>) {
-  const overrides: Record<string, unknown> = {
-    'features.apps': false, 'apps._default.enabled': false,
-    'features.multi_agent': false, 'features.multi_agent_v2': false,
-    'features.hooks': false, 'features.plugins': false,
-    'features.browser_use': false, 'features.browser_use_external': false,
-    'features.computer_use': false, 'features.in_app_browser': false,
-    'features.skill_mcp_dependency_install': false
-  };
-  for (const key of ['mcp_servers', 'plugins']) {
-    const names = Object.keys(config[key] ?? {});
-    if (names.length) overrides[key] = Object.fromEntries(names.map(name => [name, { enabled: false }]));
-  }
-  return overrides;
-}
-
-export function readOnlyArguments(config: Record<string, any>) {
-  // Codex splits dotted CLI keys literally; quotes become part of the name.
-  // Inline TOML tables retain exact names, including names containing dots.
-  return Object.entries(readOnlyOverrides(config)).flatMap(([key, value]) => {
-    const literal = value && typeof value === 'object'
-      ? `{${Object.keys(value).map(name => `${JSON.stringify(name)}={enabled=false}`).join(',')}}`
-      : JSON.stringify(value);
-    return ['-c', `${key}=${literal}`];
-  });
-}

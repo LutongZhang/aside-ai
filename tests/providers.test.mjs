@@ -48,7 +48,7 @@ async function finish(service, conversation, text = 'hello') {
   assert.equal(conversation.error, undefined);
 }
 
-test('DeepSeek credentials stay encrypted and reach both native agent connections without leaking into state or arguments', async () => withProvider(async ({ service, store, path, credentials }) => {
+test('DeepSeek credentials stay encrypted and serve main and comment threads without leaking into state or arguments', async () => withProvider(async ({ service, store, path, credentials }) => {
   await service.configureProvider({ provider: deepseek, codexPath: fixture, apiKey: testKey });
   assert.equal(store.state.preferences.model, 'deepseek-flash');
   assert.deepEqual(service.runtime.models.map(model => model.id), ['deepseek-flash', 'deepseek-v4-pro']);
@@ -69,9 +69,9 @@ test('DeepSeek credentials stay encrypted and reach both native agent connection
   const log = await readFile(join(path, 'rpc.jsonl'), 'utf8');
   assert.ok(!log.includes(testKey));
   const launches = log.trim().split('\n').map(JSON.parse).filter(item => item.launch).map(item => item.launch);
-  assert.equal(launches.length, 2);
+  assert.equal(launches.length, 1);
   assert.ok(launches.every(item => item.credentialPresent && item.args.includes('model_provider="aside_deepseek"')));
-  assert.ok(launches[1].args.includes('features.apps=false'));
+  assert.ok(launches[0].args.every(arg => !arg.startsWith('features.')));
 }));
 
 test('switching model providers resumes the same conversation with the new provider and preserves history across restart', async () => withProvider(async ({ service, store, path }) => {
@@ -165,7 +165,7 @@ for (const scenario of [
     const log = await readFile(join(path, 'rpc.jsonl'), 'utf8');
     const messages = log.trim().split('\n').map(JSON.parse);
     const launches = messages.filter(item => item.launch).map(item => item.launch);
-    assert.equal(launches.length, 2);
+    assert.equal(launches.length, 1);
     assert.ok(launches.every(launch => launch.credentialPresent && launch.args.includes(`model_provider="aside_${scenario.kind}"`) &&
       launch.args.some(arg => arg.includes(`base_url="${scenario.address}",wire_api="responses"`))));
     const turns = messages.filter(item => item.method === 'turn/start');

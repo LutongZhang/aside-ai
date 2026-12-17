@@ -1,14 +1,15 @@
 import { app, BrowserWindow, dialog, globalShortcut, ipcMain, Menu, nativeImage, safeStorage, screen, session, shell, Tray } from 'electron';
 import { dirname, join, resolve } from 'node:path';
 import { closeSync, fsyncSync, openSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
-import { readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
+import { appendFile, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import { Store } from './store.cjs';
 import { Credentials } from './providers.cjs';
 import { Service } from './service.cjs';
+import { SnapshotDelivery } from './snapshots.cjs';
 import { saveWorkspaceFile, workspacePath } from './files.cjs';
 import { forgetConversation, forgetDiscussion } from '../shared/discussions.js';
-import { discussionDirectory } from '../shared/system-discussions.js';
+import { currentSystemDiscussion, discussionDirectory, discussionTitle } from '../shared/system-discussions.js';
 import { SystemAssistant } from './system.cjs';
 import { screenshotPreview } from './screenshot.cjs';
 import { ScreenshotDraft } from './screenshot-draft.cjs';
@@ -31,6 +32,7 @@ let regionController: AbortController | undefined;
 type ScreenshotSession = {
   id: string; views: Map<BrowserWindow, ScreenshotDraft>; drafts: ScreenshotDraft[];
   complete: (item: Conversation | null) => void; submitting?: Promise<void>; ended: boolean;
+  discussion?: { id: string; title: string; active?: boolean };
 };
 let screenshotSession: ScreenshotSession | undefined;
 let shortcuts: ShortcutsManager;
@@ -45,21 +47,47 @@ let panelId: string | undefined;
 let currentSelection: SystemSelection | undefined;
 const openingSelections = new Map<string, Promise<Conversation>>();
 const trustedWindows = new Set<BrowserWindow>();
+const snapshotDeliveries = new Map<BrowserWindow, SnapshotDelivery>();
 
 function trusted(event: Electron.IpcMainEvent | Electron.IpcMainInvokeEvent) {
   return [...trustedWindows].some(view => !view.isDestroyed() && event.sender === view.webContents && event.senderFrame === view.webContents.mainFrame);
 }
 function broadcast(event: DesktopEvent) {
-  for (const view of trustedWindows) if (!view.isDestroyed()) view.webContents.send('aside:event', event);
+  if (event.type === 'snapshot') {
+    for (const delivery of snapshotDeliveries.values()) delivery.request();
+    return;
+  }
+  for (const view of trustedWindows) if (!view.isDestroyed()) {
+    if (event.type === 'system-status' && (!view.isVisible() || view.isMinimized())) continue;
+    view.webContents.send('aside:event', event);
+  }
 }
 function loadSurface(view: BrowserWindow, surface: string) {
   if (process.env.ASIDE_DEV_URL) void view.loadURL(`${process.env.ASIDE_DEV_URL}/?surface=${surface}`);
   else void view.loadFile(join(__dirname, '../../dist/index.html'), { query: { surface } });
 }
-function secureWindow(view: BrowserWindow) {
+function secureWindow(view: BrowserWindow, persistent = true) {
   trustedWindows.add(view);
+  // Screenshot editors use their own snapshot API.
+  const delivery = persistent ? new SnapshotDelivery(() => service.rendererSnapshot(),
+    snapshot => view.webContents.send('aside:event', { type: 'snapshot', snapshot }),
+    () => !view.isDestroyed() && view.isVisible() && !view.isMinimized()) : undefined;
+  if (delivery) {
+    snapshotDeliveries.set(view, delivery);
+    const visibility = () => delivery.setVisible(view.isVisible() && !view.isMinimized());
+    view.on('show', visibility);
+    view.on('hide', visibility);
+    view.on('minimize', visibility);
+    view.on('restore', visibility);
+    visibility();
+    view.webContents.on('did-start-navigation', (_event, _url, inPlace, mainFrame) => {
+      if (mainFrame && !inPlace) delivery.reset();
+    });
+  }
+  let recoveryAttempted = false;
   view.on('closed', () => {
     trustedWindows.delete(view);
+    snapshotDeliveries.delete(view);
     if (shortcutRecorder?.isDestroyed()) shortcutRecorder = undefined;
   });
   view.webContents.setWindowOpenHandler(({ url }) => { external(url).catch(() => {}); return { action: 'deny' }; });
@@ -67,8 +95,32 @@ function secureWindow(view: BrowserWindow) {
     if (url === view.webContents.getURL()) return;
     event.preventDefault(); external(url).catch(() => {});
   });
+  view.webContents.on('render-process-gone', (_event, details) => {
+    delivery?.reset();
+    if (closing || details.reason === 'clean-exit') return;
+    void appendFile(join(app.getPath('userData'), 'renderer-crashes.log'),
+      `${JSON.stringify({ time: new Date().toISOString(), url: view.webContents.getURL(), ...details })}\n`)
+      .catch(error => console.error('Aside 无法保存界面崩溃日志', error));
+    if (!persistent || view.isDestroyed()) return;
+    if (!recoveryAttempted) {
+      recoveryAttempted = true;
+      view.webContents.reload();
+      return;
+    }
+    // A second crash needs an explicit retry so a broken page cannot reload forever.
+    void dialog.showMessageBox(view, {
+      type: 'error', title: 'Aside 界面异常',
+      message: '界面进程再次退出，自动恢复未能解决问题。',
+      detail: '已保存的讨论仍然保留，可以重新加载界面。',
+      buttons: ['重新加载', '关闭窗口'], defaultId: 0, cancelId: 1
+    }).then(({ response }) => {
+      if (closing || view.isDestroyed()) return;
+      if (response === 0) view.webContents.reload();
+      else view.close();
+    }).catch(error => console.error('Aside 无法显示界面恢复提示', error));
+  });
   view.webContents.on('did-finish-load', () => {
-    view.webContents.send('aside:event', { type: 'snapshot', snapshot: service.snapshot() });
+    delivery?.setReady();
     const errors = Object.values(shortcuts.status.errors);
     if (errors.length) view.webContents.send('aside:event', { type: 'notice', text: errors.join('；') });
     if (view === panel && panelId) view.webContents.send('aside:event', { type: 'system-discussion', id: panelId });
@@ -131,10 +183,11 @@ async function showDirectory() {
   directory.webContents.send('aside:event', { type: 'system-directory', path: directoryPath });
 }
 async function captureDiscussion() {
+  if (closing || regionController) return;
   const target = await system.capture();
-  return discussSelection(target.id);
+  if (!closing && !regionController) showSelectionChoice(target);
 }
-function captureScreenshot(): Promise<Conversation | null> {
+function captureScreenshot(discussionId = currentSystemDiscussion(service.store.state)?.id): Promise<Conversation | null> {
   if (regionTask) return regionTask;
   if (closing) return Promise.resolve(null);
   const controller = new AbortController();
@@ -144,7 +197,9 @@ function captureScreenshot(): Promise<Conversation | null> {
   for (const view of visible) view.hide();
   let complete!: ScreenshotSession['complete'];
   const result = new Promise<Conversation | null>(resolve => { complete = resolve; });
-  const draftSession: ScreenshotSession = { id: randomUUID(), views: new Map(), drafts: [], complete, ended: false };
+  const discussion = discussionDirectory(service.store.state).find(item => item.id === discussionId);
+  const draftSession: ScreenshotSession = { id: randomUUID(), views: new Map(), drafts: [], complete, ended: false,
+    discussion: discussion && { id: discussion.id, title: discussionTitle(discussion), active: !!discussion.activeTurn } };
   screenshotSession = draftSession;
   const temporary = join(app.getPath('userData'), 'screenshot-drafts', draftSession.id);
   const end = () => { if (!draftSession.submitting) complete(null); };
@@ -168,7 +223,7 @@ function captureScreenshot(): Promise<Conversation | null> {
       draftSession.views.set(view, draft);
       view.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
       view.setAlwaysOnTop(true, 'screen-saver');
-      secureWindow(view);
+      secureWindow(view, false);
       view.on('closed', end);
       view.webContents.on('render-process-gone', end);
       view.webContents.once('did-fail-load', end);
@@ -206,12 +261,13 @@ function submitScreenshot(event: Electron.IpcMainInvokeEvent, input: ScreenshotC
   if (active.submitting) return active.submitting;
   const work = (async () => {
     const target = await draft.prepare(screenshotDirectory, input);
+    if (input.discussionId !== undefined && input.discussionId !== active.discussion?.id) throw new Error('目标讨论已变化，请重新截图');
     if (closing) { active.complete(null); return; }
     let item: Conversation;
-    try { item = await service.submitScreenshot(target, input.question.trim()); }
-    catch (error) {
+    try { item = await service.submitScreenshot(target, input.question.trim(), input.discussionId); }
+    catch (error: any) {
       console.error('Unable to save screenshot discussion', error);
-      throw new Error('保存截图讨论失败，内容已保留，请重试');
+      throw new Error(`保存截图讨论失败：${error.message}。内容已保留，可重试或选择新讨论`);
     }
     draft.retain();
     active.complete(item);
@@ -243,13 +299,15 @@ function requestScreenshot() {
     else report();
   });
 }
-function discussSelection(id: string): Promise<Conversation> {
-  const pending = openingSelections.get(id);
+function discussSelection(input: { selectionId: string; discussionId?: string }): Promise<Conversation> {
+  if (!input || typeof input.selectionId !== 'string' || (input.discussionId !== undefined && typeof input.discussionId !== 'string')) return Promise.reject(new Error('选区请求无效'));
+  const id = input.selectionId, key = JSON.stringify([id, input.discussionId]);
+  const pending = openingSelections.get(key);
   if (pending) return pending;
   if (!currentSelection || currentSelection.id !== id || !system.status.enabled) return Promise.reject(new Error('选区已变化，请重新选择'));
   const work = (async () => {
     const target = await system.pin(id);
-    const conversation = await service.createSystemDiscussion(target, true);
+    const conversation = await service.createSystemDiscussion(target, input.discussionId);
     await showPanel(conversation.id);
     return conversation;
   })().catch(async error => {
@@ -258,28 +316,38 @@ function discussSelection(id: string): Promise<Conversation> {
     if (panel?.webContents.isLoading()) panel.webContents.once('did-finish-load', report);
     else report();
     throw error;
-  }).finally(() => { openingSelections.delete(id); });
-  openingSelections.set(id, work);
+  }).finally(() => { openingSelections.delete(key); });
+  openingSelections.set(key, work);
   return work;
 }
-function selectionBubble(selection?: SystemSelection) {
+function updateSelection(selection?: SystemSelection) {
+  if (selection?.id !== currentSelection?.id) bubble?.hide();
   currentSelection = selection;
-  service.publish();
-  if (regionController || !system.status.enabled || !selection?.bounds || panel?.isVisible() || directory?.isVisible()) { bubble?.hide(); return; }
+  broadcast({ type: 'system-status', system: system.status });
+}
+function showSelectionChoice(selection: SystemSelection) {
+  if (!system.status.enabled) return;
+  const width = currentSystemDiscussion(service.store.state) ? 340 : 220;
+  const height = 62;
   if (!bubble) {
     bubble = new BrowserWindow({
-      width: 106, height: 38, show: false, frame: false, transparent: true,
-      focusable: false, alwaysOnTop: true, skipTaskbar: true, resizable: false,
+      width, height, show: false, frame: false, transparent: true,
+      alwaysOnTop: true, skipTaskbar: true, resizable: false,
       webPreferences: { preload: join(__dirname, 'preload.cjs'), contextIsolation: true, nodeIntegration: false, sandbox: true }
     });
     secureWindow(bubble); loadSurface(bubble, 'bubble');
+    bubble.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+    bubble.on('blur', () => bubble?.hide());
     bubble.on('closed', () => { bubble = undefined; });
   }
-  const { bounds } = selection;
+  const bounds = selection.bounds ?? { ...screen.getCursorScreenPoint(), width: 0, height: 0 };
   const area = screen.getDisplayNearestPoint({ x: Math.round(bounds.x), y: Math.round(bounds.y) }).workArea;
-  bubble.setPosition(Math.round(Math.max(area.x, Math.min(bounds.x + bounds.width, area.x + area.width - 106))),
-    Math.round(Math.max(area.y, Math.min(bounds.y + bounds.height + 5, area.y + area.height - 38))));
-  bubble.showInactive();
+  bubble.setSize(width, height);
+  bubble.setPosition(Math.round(Math.max(area.x, Math.min(bounds.x + bounds.width, area.x + area.width - width))),
+    Math.round(Math.max(area.y, Math.min(bounds.y + bounds.height + 5, area.y + area.height - height))));
+  directory?.hide();
+  bubble.show();
+  bubble.focus();
 }
 async function enableSystem(enabled: boolean) {
   const status = await system.enable(enabled);
@@ -318,7 +386,20 @@ async function external(url: string) {
 }
 
 function registerIPC() {
-  ipcMain.handle('aside:screenshotSnapshot', event => screenshotEditor(event).draft.snapshot);
+  ipcMain.on('aside:state-request', event => {
+    if (!trusted(event)) return;
+    const view = BrowserWindow.fromWebContents(event.sender);
+    if (view) snapshotDeliveries.get(view)?.request();
+  });
+  ipcMain.on('aside:snapshotAck', (event, id: unknown) => {
+    if (!trusted(event) || typeof id !== 'number') return;
+    const view = BrowserWindow.fromWebContents(event.sender);
+    if (view) snapshotDeliveries.get(view)?.acknowledge(id);
+  });
+  ipcMain.handle('aside:screenshotSnapshot', event => {
+    const { active, draft } = screenshotEditor(event);
+    return { ...draft.snapshot, discussion: active.discussion };
+  });
   ipcMain.handle('aside:screenshotCommit', submitScreenshot);
   ipcMain.handle('aside:screenshotCancel', event => {
     const { active } = screenshotEditor(event);
@@ -345,7 +426,8 @@ function registerIPC() {
     } catch (error: any) { event.returnValue = { error: error.message }; }
   });
   const methods: Record<string, (input: any) => any> = {
-    snapshot: () => service.snapshot(),
+    snapshot: () => service.rendererSnapshot(),
+    toolOutputs: ids => service.toolOutputs(ids),
     connect: path => service.connect(path),
     configureProvider: input => service.configureProvider(input),
     testProvider: () => service.testProvider(),
@@ -376,24 +458,34 @@ function registerIPC() {
       return status;
     },
     systemCapture: captureDiscussion,
-    systemScreenshot: captureScreenshot,
+    systemScreenshot: input => captureScreenshot(input?.discussionId),
     systemFocus: input => service.saveSystemFocus(input),
-    systemImage: id => {
-      if (typeof id !== 'string') throw new Error('讨论无效');
-      const target = service.store.state.conversations.find(item => item.id === id)?.systemTarget;
-      return screenshotPreview([screenshotDirectory, join(app.getPath('userData'), 'window-context')], target);
+    systemImage: input => {
+      if (!input || typeof input.id !== 'string' || (input.messageId !== undefined && typeof input.messageId !== 'string')) throw new Error('讨论无效');
+      const item = service.store.state.conversations.find(item => item.id === input.id);
+      const message = input.messageId ? item?.messages.find(value => value.id === input.messageId && value.role === 'user') : undefined;
+      // Older screenshot messages already saved their original image paths and focus.
+      const target = input.messageId ? message?.systemTarget ?? (message?.screenshot && item?.systemTarget?.visual ? {
+        ...item.systemTarget, visual: { ...item.systemTarget.visual, images: message.images ?? [],
+          capturedAt: message.screenshot.capturedAt, focus: message.screenshot.focus,
+          annotatedImage: message.screenshot.focus.length && (message.images?.length ?? 0) > 1 ? message.images!.at(-1) : undefined }
+      } : undefined) : item?.systemTarget;
+      const previewTarget = input.messageId && target?.visual?.annotatedImage
+        ? { ...target, visual: { ...target.visual, images: [target.visual.annotatedImage] } } : target;
+      return screenshotPreview([screenshotDirectory, join(app.getPath('userData'), 'window-context')], previewTarget);
     },
     systemCreate: () => service.createSystemDiscussion(),
     systemDirectory: showDirectory,
     systemDirectoryHide: () => directory?.hide(),
     systemView: input => service.saveSystemView(input),
-    systemReturn: id => service.returnSystemFile(id),
-    showMain: () => { if (regionController) return; directory?.hide(); if (!window) createWindow(); window?.show(); window?.focus(); },
+    showMain: () => { if (regionController) return; bubble?.hide(); directory?.hide(); if (!window) createWindow(); window?.show(); window?.focus(); },
     systemDiscuss: discussSelection,
+    systemChoiceHide: () => bubble?.hide(),
     systemShow: showPanel,
     systemHide: () => panel?.hide(),
     systemDraft: input => service.saveSystemDraft(input),
     applySystemProposal: input => service.applySystemProposal(input),
+    refreshSystemFile: input => service.refreshSystemFile(input),
     createDocumentComment: input => service.createDocumentComment(input),
     applyDocumentProposal: input => service.applyDocumentProposal(input),
     restoreDocument: input => service.restoreDocument(input),
@@ -416,6 +508,7 @@ function registerIPC() {
       return deleted;
     },
     send: input => service.send(input),
+    access: input => service.access(input),
     applyRewrite: input => service.applyRewrite(input),
     restoreAnswer: input => service.restoreAnswer(input),
     interrupt: id => service.interrupt(id),
@@ -462,7 +555,7 @@ function registerIPC() {
   for (const [name, handler] of Object.entries(methods)) ipcMain.handle(`aside:${name}`, async (event, input) => {
     if (!trusted(event)) throw new Error('IPC 来源无效');
     if ([...screenshotSession?.views.keys() ?? []].some(view => view.webContents === event.sender)) throw new Error('截图浮层不能调用此操作');
-    if (event.sender === bubble?.webContents && !['snapshot', 'systemDiscuss'].includes(name)) throw new Error('悬浮入口不能调用此操作');
+    if (event.sender === bubble?.webContents && !['snapshot', 'systemDiscuss', 'systemChoiceHide'].includes(name)) throw new Error('悬浮入口不能调用此操作');
     return handler(input);
   });
 }
@@ -543,14 +636,18 @@ app.whenReady().then(async () => {
   service = new Service(store, system, () => shortcuts.status, credentials);
   await service.initialize();
   service.on('event', broadcast);
-  system.on('selection', selectionBubble);
-  system.on('status', () => service.publish());
+  system.on('selection', updateSelection);
+  system.on('status', () => broadcast({ type: 'system-status', system: system.status }));
   // Start the native activation tracker before the floating panel takes focus.
   if (process.platform === 'darwin') await enableSystem(true);
   service.on('open-url', url => external(url).catch(() => {}));
   registerIPC();
   if (process.platform === 'darwin') {
-    tray = new Tray(nativeImage.createFromNamedImage('NSTouchBarComposeTemplate'));
+    const image = nativeImage.createFromPath(app.isPackaged
+      ? join(process.resourcesPath, 'trayTemplate.png')
+      : join(app.getAppPath(), 'desktop/trayTemplate.png'));
+    image.setTemplateImage(true);
+    tray = new Tray(image);
     tray.setToolTip('Aside · 系统助手');
     tray.on('click', () => { if (directory?.isVisible()) directory.hide(); else void showDirectory(); });
     tray.on('right-click', () => { directory?.hide(); if (trayMenu) tray?.popUpContextMenu(trayMenu); });

@@ -9,7 +9,7 @@ import ts from 'typescript';
 import { renderToStaticMarkup } from 'react-dom/server';
 
 const require = createRequire(import.meta.url);
-const { saveWorkspaceFile } = require('../dist-desktop/desktop/files.cjs');
+const { saveWorkspaceFile, workspacePath } = require('../dist-desktop/desktop/files.cjs');
 async function rendererModule(path, replacements = {}) {
   let code = ts.transpileModule(await readFile(resolve(path), 'utf8'), {
     compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext, jsx: ts.JsxEmit.React, esModuleInterop: true }
@@ -130,16 +130,25 @@ test('native save destination copies binary files from absolute, relative and fi
   assert.deepEqual(await readFile(source), bytes);
 }));
 
-test('saving rejects missing files, directories, unsafe schemes and symlinks outside the workspace, including dialog-time changes', async () => withFiles(async ({
+test('saving files outside the workspace preserves binary data while browsing remains scoped to the workspace', async () => withFiles(async ({
+  root, destination, bytes, workspaces
+}) => {
+  const outside = join(destination, 'outside.pptx'); await writeFile(outside, bytes);
+  const linked = join(root, 'link.pptx'); await symlink(outside, linked);
+  for (const [index, input] of [outside, '../downloads/outside.pptx', linked, pathToFileURL(outside).href].entries()) {
+    const output = join(destination, `saved-${index}.pptx`);
+    assert.equal(await saveWorkspaceFile(workspaces, 'workspace', input, async () => output), output);
+    assert.deepEqual(await readFile(output), bytes);
+    await assert.rejects(workspacePath(workspaces, 'workspace', input), /工作目录之外/);
+  }
+}));
+
+test('saving rejects missing files, directories, unsafe schemes and dialog-time path changes', async () => withFiles(async ({
   root, destination, source, workspaces
 }) => {
   const outside = join(destination, 'outside.pptx'); await writeFile(outside, 'outside');
-  const linked = join(root, 'link.pptx'); await symlink(outside, linked);
   let pickerCalls = 0;
   const picker = async () => { pickerCalls++; return join(destination, 'saved.pptx'); };
-  for (const input of [outside, '../downloads/outside.pptx', linked]) {
-    await assert.rejects(saveWorkspaceFile(workspaces, 'workspace', input, picker), /工作目录之外/);
-  }
   await assert.rejects(saveWorkspaceFile(workspaces, 'workspace', root, picker), /只能保存文件/);
   await assert.rejects(saveWorkspaceFile(workspaces, 'workspace', 'missing.pptx', picker), { code: 'ENOENT' });
   await assert.rejects(saveWorkspaceFile(workspaces, 'missing', source, picker), /工作目录不存在/);
@@ -151,6 +160,6 @@ test('saving rejects missing files, directories, unsafe schemes and symlinks out
   await assert.rejects(saveWorkspaceFile(workspaces, 'workspace', source, async () => {
     await rm(source); await symlink(outside, source);
     return join(destination, 'changed.pptx');
-  }), /工作目录之外/);
+  }), /源文件路径已改变/);
   await assert.rejects(readFile(join(destination, 'changed.pptx')), { code: 'ENOENT' });
 }));

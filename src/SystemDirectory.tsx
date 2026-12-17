@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { Snapshot } from '../shared/models';
 import { discussionDirectory, discussionLocation, discussionPath, discussionStatus, discussionTime, discussionTitle, fileName } from '../shared/system-discussions';
 import { Icon } from './Icon';
@@ -36,12 +36,15 @@ export function SystemDirectory() {
     if (!api) return;
     const off = api.subscribe(event => {
       if (event.type === 'snapshot') setSnapshot(event.snapshot);
+      if (event.type === 'system-status') setSnapshot(previous => previous && { ...previous, system: event.system });
       if (event.type === 'system-directory') { setPath(event.path); setCurrent(false); search.current?.focus(); }
       if (event.type === 'notice') setNotice(event.text);
     });
-    void api.snapshot().then(setSnapshot);
     return off;
   }, []);
+  useLayoutEffect(() => {
+    if (snapshot?.deliveryId !== undefined) api?.snapshotAck(snapshot.deliveryId);
+  }, [snapshot?.deliveryId]);
   return <div className="system-directory" onKeyDown={event => {
     if (event.key === 'Escape') void api?.systemDirectoryHide();
     if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') { event.preventDefault(); search.current?.focus(); }

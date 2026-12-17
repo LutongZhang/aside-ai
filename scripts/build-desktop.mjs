@@ -3,7 +3,8 @@ import { spawnSync } from 'node:child_process';
 rmSync('dist-desktop', { recursive: true, force: true });
 for (const args of [
   ['node_modules/typescript/bin/tsc', '-p', 'desktop/tsconfig.json'],
-  ['scripts/build-native.mjs']
+  ['scripts/build-native.mjs'],
+  ['scripts/build-excel.mjs']
 ]) {
   const result = spawnSync(process.execPath, args, { stdio: 'inherit' });
   if (result.status !== 0) process.exit(result.status ?? 1);

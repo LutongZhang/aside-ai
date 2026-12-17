@@ -1,8 +1,12 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import appIcon from '../desktop/icon.svg';
 import { Icon } from './Icon';
 import { AnnotatedText } from './AnnotatedText';
 import { RewriteCard } from './RewriteCard';
 import { RequestCard } from './RequestCard';
+import { AccessMenu } from './AccessMenu';
+import { AsyncQuestions } from './AsyncQuestions';
+import { PlanProgress, ToolDetails } from './ToolDetails';
 import { DocumentViewer } from './DocumentViewer';
 import { SystemProposalCard } from './SystemAssistant';
 import { ShortcutSettings } from './ShortcutSettings';
@@ -55,6 +59,7 @@ export function App() {
   const uiRef = useRef(ui);
   const readingAnchor = useRef<ReadingAnchor>();
   const revisionStamp = useRef('');
+  const sending = useRef(new Set<string>());
   const { state, runtime, pending } = snapshot;
   const shortcuts = snapshot.shortcuts?.values ?? shortcutValues(state.preferences.shortcuts);
   const mains = state.conversations.filter(item => item.kind === 'main');
@@ -89,6 +94,7 @@ export function App() {
 
   useEffect(() => {
     if (!api) return;
+    let initialized = false;
     const unsubscribe = api.subscribe(event => {
       if (event.type === 'snapshot') {
         const stamp = event.snapshot.state.conversations.filter(item => item.kind === 'main')
@@ -99,20 +105,21 @@ export function App() {
           revisionStamp.current = stamp;
         }
         setSnapshot(event.snapshot);
-        if (event.snapshot.terminal) { setTerminal(event.snapshot.terminal.output); setTerminalRunning(event.snapshot.terminal.running); }
+        if (event.snapshot.terminal) {
+          setTerminal(event.snapshot.terminal.output); setTerminalRunning(event.snapshot.terminal.running);
+          if (!initialized && event.snapshot.terminal.running) setTerminalOpen(true);
+        }
+        initialized = true;
       }
+      if (event.type === 'system-status') setSnapshot(previous => ({ ...previous, system: event.system }));
       if (event.type === 'notice') setNotice(event.text);
       if (event.type === 'terminal') { setTerminal(previous => (previous + event.text).slice(-500000)); setTerminalRunning(event.running); }
     });
-    api.snapshot().then(value => {
-      setSnapshot(value);
-      if (value.terminal) {
-        setTerminal(value.terminal.output); setTerminalRunning(value.terminal.running);
-        if (value.terminal.running) setTerminalOpen(true);
-      }
-    }).catch(error => setNotice(error.message));
     return unsubscribe;
   }, []);
+  useLayoutEffect(() => {
+    if (snapshot.deliveryId !== undefined) api?.snapshotAck(snapshot.deliveryId);
+  }, [snapshot.deliveryId]);
   useEffect(() => { uiRef.current = ui; saveUI({ ...ui, positions: positions.current }); }, [ui]);
   useEffect(() => { if (notice) { const timer = setTimeout(() => setNotice(''), 6500); return () => clearTimeout(timer); } }, [notice]);
   useEffect(() => { if (highlightAnswer) { const timer = setTimeout(() => setHighlightAnswer(''), 2200); return () => clearTimeout(timer); } }, [highlightAnswer]);
@@ -233,12 +240,13 @@ export function App() {
     setSelection(null);
   }
   async function send(conversation: Conversation, text?: string, regenerate?: string) {
-    if (!api) return;
+    if (!api || !canRun || sending.current.has(conversation.id) || conversation.activeTurn === 'preparing') return;
     const submittedDraft = draft(conversation.id);
     const fromDraft = text === undefined;
     const value = (text ?? submittedDraft).trim();
     const attachments = fromDraft ? images[conversation.id] ?? [] : [];
     if (!value && !attachments.length) return;
+    sending.current.add(conversation.id);
     try {
       await api.send({ id: conversation.id, text: value, images: attachments, regenerate });
       if (regenerate) {
@@ -258,6 +266,7 @@ export function App() {
         setImages(previous => ({ ...previous, [conversation.id]: (previous[conversation.id] ?? []).filter(path => !attachments.includes(path)) }));
       }
     } catch (error: any) { setNotice(error.message.replace(/^Error invoking remote method '[^']+': (Error: )?/, '')); }
+    finally { sending.current.delete(conversation.id); }
   }
   function readSelection() {
     const selected = window.getSelection();
@@ -352,12 +361,14 @@ export function App() {
       {attached.length > 0 && <div className="attachments">{attached.map(path => <button type="button" key={path} onClick={() => setImages(previous => ({ ...previous, [conversation!.id]: attached.filter(item => item !== path) }))}>{path.split('/').pop()} <Icon name="close" size={12} /></button>)}</div>}
       <textarea aria-label={isComment ? '段落讨论输入' : '主对话输入'} value={draft(conversation?.id)} disabled={!conversation} placeholder={isComment ? '提出疑问或修改意见，AI 会给出建议…' : '给 Codex 一个任务，或从一个问题开始…'}
         onChange={event => conversation && setDraft(conversation.id, event.target.value)}
-        onKeyDown={event => { if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); if (conversation && !conversation.activeTurn) void send(conversation); } }} />
+        onKeyDown={event => { if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); if (conversation) void send(conversation); } }} />
       <div className="composer-bottom">
         <button type="button" className="icon-button" title="附加图片" disabled={!conversation || !api || !model?.images} onClick={() => api && conversation && void run(async () => { const paths = await api.pickImages(); setImages(previous => ({ ...previous, [conversation.id]: [...attached, ...paths] })); })}><Icon name="plus" size={17} /></button>
-        <span className="composer-hint">{isComment ? '独立讨论' : 'Shift ↵ 换行'}</span>
-        {conversation?.activeTurn ? <button type="button" className="send stop" title="停止任务" onClick={() => api && void run(() => api.interrupt(conversation.id))}>■</button>
-          : <button className="send" type="submit" title="发送" disabled={!canRun || !conversation || (!draft(conversation.id).trim() && !attached.length)}><Icon name="arrow" size={17} /></button>}
+        {conversation && <AccessMenu key={conversation.id} conversation={conversation} disabled={!api}
+          onChange={mode => api!.access({ id: conversation.id, mode })} onError={setNotice} />}
+        <span className="composer-hint">{conversation?.activeTurn === 'preparing' ? '正在准备任务…' : conversation?.activeTurn ? 'Enter 追加指令' : isComment ? '独立讨论' : 'Shift ↵ 换行'}</span>
+        {conversation?.activeTurn && <button type="button" className="send stop" title="停止任务" onClick={() => api && void run(() => api.interrupt(conversation.id))}>■</button>}
+        <button className="send" type="submit" title={conversation?.activeTurn ? '追加指令' : '发送'} disabled={!canRun || !conversation || conversation.activeTurn === 'preparing' || (!draft(conversation.id).trim() && !attached.length)}><Icon name="arrow" size={17} /></button>
       </div>
     </form>;
   }
@@ -418,6 +429,11 @@ export function App() {
         }); }}
         onRead={() => void viewDocumentVersion()} />}
       {message.systemProposal && <SystemProposalCard conversation={owner} message={message} onError={setNotice} />}
+      {message.role === 'assistant' && <>
+        <AsyncQuestions conversationId={owner.id} message={message} disabled={!canRun || !api}
+          onSend={input => api!.send(input)} />
+        <PlanProgress tools={toolItems} />
+      </>}
       {message.role === 'assistant' && <div className="message-actions">
         <button title="复制回答" onClick={() => void run(() => navigator.clipboard.writeText(message.rewrite?.replacement ?? message.text))}><Icon name="copy" size={14} /></button>
         {!inComment && message.status === 'completed' && !old && <button disabled={Boolean(main?.activeTurn) || !canRun} title="重新生成，保留旧版本和讨论" onClick={() => void send(owner, '请重新回答上一轮问题，并改进你刚才的回答。', message.id)}><Icon name="refresh" size={14} /></button>}
@@ -491,7 +507,7 @@ export function App() {
                 onRefresh={() => void openDocument(documentView.document.path)} />}
               {main?.systemTarget && <div className="system-reference"><strong>{main.systemTarget.app} · 原选区</strong><small>{main.systemTarget.document}</small><blockquote>{main.systemTarget.text}</blockquote><button onClick={() => api && void run(() => api.systemShow(main.id))}>在悬浮助手中继续讨论</button></div>}
               {!main?.messages.length && !main?.documentId && !main?.systemTarget && <div className="welcome">
-                <div className="welcome-mark">a<span>·</span></div>
+                <img className="welcome-mark" src={appIcon} alt="Aside" width={88} height={88} />
                 <span className="eyebrow">A LITTLE SPACE FOR BIG IDEAS</span>
                 <h1>从一个问题开始。<br /><span>在每个疑问旁，继续。</span></h1>
                 <p>与 Codex 一起工作。读到不明白的地方，<br />选中文字，就能在原文旁展开独立讨论。</p>
@@ -502,6 +518,7 @@ export function App() {
               </div>}
               {main?.messages.map(message => renderMainMessage(message, main))}
               {main && requestCards(main.id)}
+              {main?.activeTurn && !main.messages.some(message => message.role === 'assistant' && message.turnId === main.activeTurn) && <PlanProgress tools={main.tools.filter(tool => tool.turnId === main.activeTurn)} />}
               {main?.error && <div className="error-card"><Icon name="warning" size={17} /><span>{main.error}</span></div>}
               {main?.activeTurn && <button className="activity" onClick={() => main.tools.length && setToolDrawer({ title: '当前任务', tools: main.tools.filter(tool => tool.turnId === main.activeTurn) })}><span className="status-dot" />{liveTool(main)?.title ?? 'Codex 正在思考…'}</button>}
               <div className="reader-end" />
@@ -547,7 +564,7 @@ export function App() {
       <blockquote>{deleteTarget.kind === 'main' ? deleteTarget.title : deleteTarget.quote}</blockquote><div className="settings-actions"><button disabled={deleting} onClick={() => setDeleteTarget(null)}>取消</button><button className="primary" disabled={deleting} onClick={() => void deleteSession()}>{deleting ? '正在删除…' : '删除'}</button></div>
     </section></div>}
     {runtime.status === 'error' && !settings && <button className="connection-banner" onClick={() => setSettings(true)}><Icon name="warning" size={14} /> Codex 连接失败 · 查看详情</button>}
-    {settings && <div className="modal-backdrop" onMouseDown={event => event.target === event.currentTarget && setSettings(false)}><section className="settings-modal" role="dialog" aria-label="Aside 设置"><div className="modal-title"><h2>Aside 设置</h2><button title="关闭设置" onClick={() => setSettings(false)}><Icon name="close" size={17} /></button></div><ProviderSettings snapshot={snapshot} /><ShortcutSettings snapshot={snapshot} /><div className="appearance-setting"><span>深色外观</span><button aria-label="切换深色外观" className={`toggle ${ui.dark ? 'on' : ''}`} onClick={() => setUI(previous => ({ ...previous, dark: !previous.dark }))}><span /></button></div><div className="settings-footnote">普通任务沿用 Codex 的工具与审批配置；截图与批注自动使用只读流程。<br />每次发送同步主对话的已完成内容，引用原文保留版本。</div></section></div>}
-    {toolDrawer && <div className="drawer-backdrop" onClick={() => setToolDrawer(null)}><section className="tool-drawer" onClick={event => event.stopPropagation()}><div className="modal-title"><h2>{toolDrawer.title}</h2><button title="关闭工具详情" onClick={() => setToolDrawer(null)}><Icon name="close" size={17} /></button></div>{toolDrawer.tools.map(tool => { const live = state.conversations.flatMap(item => item.tools).find(item => item.id === tool.id) ?? tool; return <div className="tool-detail" key={tool.id}><div><strong>{live.title}</strong><span>{live.status}</span></div><pre>{live.detail}</pre>{live.output && <pre className="tool-output">{live.output}</pre>}</div>; })}</section></div>}
+    {settings && <div className="modal-backdrop" onMouseDown={event => event.target === event.currentTarget && setSettings(false)}><section className="settings-modal" role="dialog" aria-label="Aside 设置"><div className="modal-title"><h2>Aside 设置</h2><button title="关闭设置" onClick={() => setSettings(false)}><Icon name="close" size={17} /></button></div><ProviderSettings snapshot={snapshot} /><ShortcutSettings snapshot={snapshot} /><div className="appearance-setting"><span>深色外观</span><button aria-label="切换深色外观" className={`toggle ${ui.dark ? 'on' : ''}`} onClick={() => setUI(previous => ({ ...previous, dark: !previous.dark }))}><span /></button></div><div className="settings-footnote">所有对话沿用 Codex 的工具与审批配置；正文改写建议由你点击应用。<br />每次发送同步主对话的已完成内容，引用原文保留版本。</div></section></div>}
+    {toolDrawer && <ToolDetails title={toolDrawer.title} tools={toolDrawer.tools.map(tool => state.conversations.flatMap(item => item.tools).find(item => item.id === tool.id) ?? tool)} onClose={() => setToolDrawer(null)} />}
   </div>;
 }

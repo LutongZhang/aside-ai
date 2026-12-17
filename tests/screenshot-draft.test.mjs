@@ -64,3 +64,28 @@ test('screenshot submission saves image and question atomically, retries without
     assert.ok(await readFile(target.visual.images[0]));
   } finally { store.save = save; await service.close(); await draft.cleanup(); await rm(root, { recursive: true, force: true }); }
 });
+
+test('continuing screenshot save failure preserves the earlier image, draft and thread until retry', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'aside-continue-submit-'));
+  const draft = new ScreenshotDraft('capture', bytes, bounds, context);
+  const store = new Store(root); await store.load();
+  const service = new Service(store); await service.initialize();
+  const save = store.save;
+  try {
+    const a = await draft.prepare(join(root, 'screenshots'), input(draft));
+    const item = await service.submitScreenshot(a, '旧草稿');
+    item.threadId = 'existing-thread';
+    const b = { ...a, id: 'second-capture', text: '新的截图' };
+    store.save = async () => { throw new Error('disk failed'); };
+    await assert.rejects(service.submitScreenshot(b, '新问题', item.id), /disk failed/);
+    assert.equal(item.systemTarget.id, a.id);
+    assert.equal(store.state.systemDrafts[item.id], '旧草稿');
+    assert.equal(item.threadId, 'existing-thread');
+    store.save = save;
+    assert.equal((await service.submitScreenshot(b, '新问题', item.id)).id, item.id);
+    assert.equal(item.systemTarget.id, b.id);
+    assert.equal(item.threadId, 'existing-thread');
+    assert.equal(store.state.systemDrafts[item.id], '新问题');
+    assert.deepEqual(item.messages, []);
+  } finally { store.save = save; await service.close(); await draft.cleanup(); await rm(root, { recursive: true, force: true }); }
+});
