@@ -30,6 +30,12 @@ import type { CommentInput, Conversation, DeletedComment, DeletedConversation, D
 
 const exec = promisify(execFile);
 const truncate = (text: string) => text.length > 1000000 ? `${text.slice(0, 1000000)}\n[输出超过 1 MB，已截断]` : text;
+function updateToolOutput(tool: Tool, text: string) {
+  const output = truncate(text);
+  if (tool.output === output) return;
+  tool.output = output;
+  tool.outputRevision = (tool.outputRevision ?? 0) + 1;
+}
 type TurnTask = { rpc?: CodexRPC; windowTarget?: SystemSelection; turnId?: string; userId?: string; syncedTurnIds?: string[]; rewrite?: RewriteTarget; documentTarget?: DocumentTarget; systemTarget?: SystemSelection; fileContext?: SystemFileContext; fileEdit?: SystemFileEdit; verifying?: Promise<WindowResult>; namespaces?: Awaited<ReturnType<typeof officeNamespaces>>; scratch?: string; fingerprint?: string; writer?: string; finishing?: Promise<void>; cwd?: string; regenerate?: string; responses?: Map<string, string>; prepared: Promise<void> };
 async function fingerprint(path: string) {
   const hash = createHash('sha256');
@@ -81,6 +87,21 @@ export class Service extends EventEmitter {
     }
   }
   snapshot() { return { state: this.store.state, runtime: this.runtime, pending: [...this.pending.values()].map(item => item.view), terminal: this.terminalView, system: this.system?.status, shortcuts: this.shortcutStatus?.() }; }
+  rendererSnapshot() {
+    const snapshot = this.snapshot();
+    return { ...snapshot, state: { ...snapshot.state, conversations: snapshot.state.conversations.map(item => ({
+      ...item, tools: item.tools.map(tool => ({ ...tool, output: '', outputLength: tool.output.length }))
+    })) } };
+  }
+  toolOutputs(ids: string[]): Record<string, string> {
+    if (!Array.isArray(ids) || ids.some(id => typeof id !== 'string')) throw new Error('工具记录请求无效');
+    const tools = this.store.state.conversations.flatMap(item => item.tools);
+    return Object.fromEntries(ids.map(id => {
+      const tool = tools.find(item => item.id === id);
+      if (!tool) throw new Error('工具记录不存在');
+      return [id, tool.output];
+    }));
+  }
   publish(persist = false) {
     if (persist) {
       clearTimeout(this.timer);
@@ -1019,10 +1040,10 @@ for (const [id, request] of this.pending) if (request.view.conversationId === co
         tool.status = message.method === 'item/completed' ? item.status ?? 'completed' : 'running';
         tool.title = toolTitle(item);
         tool.detail = detail;
-        if (item.aggregatedOutput != null) tool.output = truncate(item.aggregatedOutput);
-        if (item.result != null || item.error != null) tool.output = truncate(JSON.stringify(item.result ?? item.error, null, 2));
-        if (item.type === 'dynamicToolCall' && item.contentItems) tool.output = truncate(item.contentItems.filter((content: any) => content.type === 'inputText').map((content: any) => content.text).join('\n'));
-        if (item.type === 'collabAgentToolCall' && item.agentsStates) tool.output = truncate(JSON.stringify(item.agentsStates, null, 2));
+        if (item.aggregatedOutput != null) updateToolOutput(tool, item.aggregatedOutput);
+        if (item.result != null || item.error != null) updateToolOutput(tool, JSON.stringify(item.result ?? item.error, null, 2));
+        if (item.type === 'dynamicToolCall' && item.contentItems) updateToolOutput(tool, item.contentItems.filter((content: any) => content.type === 'inputText').map((content: any) => content.text).join('\n'));
+        if (item.type === 'collabAgentToolCall' && item.agentsStates) updateToolOutput(tool, JSON.stringify(item.agentsStates, null, 2));
       }
     } else if (message.method === 'turn/plan/updated') {
       const id = `plan:${turnId}`;
@@ -1043,7 +1064,7 @@ for (const [id, request] of this.pending) if (request.view.conversationId === co
       tool.detail = truncate(tool.detail + params.delta);
     } else if (message.method === 'item/commandExecution/outputDelta' || message.method === 'item/fileChange/outputDelta') {
       const tool = conversation.tools.find(item => item.id === params.itemId);
-      if (tool) tool.output = truncate(tool.output + params.delta);
+      if (tool) updateToolOutput(tool, tool.output + params.delta);
     } else if (message.method === 'turn/diff/updated') {
       conversation.diff = params.diff ?? '';
     } else if (message.method === 'thread/tokenUsage/updated') {

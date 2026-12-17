@@ -31,7 +31,7 @@ export type Message = {
 export type PlanStep = { step: string; status: 'pending' | 'in_progress' | 'completed' };
 export type Tool = {
   id: string; turnId: string; type: string; title: string; status: string;
-  detail: string; output: string;
+  detail: string; output: string; outputRevision?: number; outputLength?: number;
   plan?: PlanStep[];
 };
 export type Conversation = {
@@ -76,7 +76,7 @@ export type Runtime = {
   modelTest?: { status: 'testing' | 'passed' | 'failed'; error?: string };
   models: { id: string; name: string; efforts: string[]; defaultEffort: string; images: boolean }[];
 };
-export type Snapshot = { state: State; runtime: Runtime; pending: PendingRequest[]; terminal?: { workspaceId: string; output: string; running: boolean }; system?: SystemStatus; shortcuts?: ShortcutStatus };
+export type Snapshot = { state: State; runtime: Runtime; pending: PendingRequest[]; terminal?: { workspaceId: string; output: string; running: boolean }; system?: SystemStatus; shortcuts?: ShortcutStatus; deliveryId?: number };
 export type SendInput = { id: string; text: string; images?: string[]; regenerate?: string; answerMessageId?: string };
 export type CommentInput = { parentId: string; answerId: string; quote: string; anchors: Anchor[] };
 export type DeletedComment = { id: string; proposalIds: string[] };
@@ -92,6 +92,8 @@ export type DesktopAPI = {
   loadUI(): string | null;
   saveUI(content: string): void;
   snapshot(): Promise<Snapshot>;
+  snapshotAck(deliveryId: number): void;
+  toolOutputs(ids: string[]): Promise<Record<string, string>>;
   connect(codexPath?: string): Promise<void>;
   configureProvider(input: ProviderInput): Promise<void>;
   testProvider(): Promise<void>;
@@ -151,6 +153,7 @@ export type DesktopAPI = {
 };
 export type DesktopEvent =
   | { type: 'snapshot'; snapshot: Snapshot }
+  | { type: 'system-status'; system: SystemStatus }
   | { type: 'system-discussion'; id: string }
   | { type: 'system-directory'; path?: string }
   | { type: 'shortcut-recorded'; accelerator: string }

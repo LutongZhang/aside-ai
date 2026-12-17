@@ -1,11 +1,12 @@
 import { app, BrowserWindow, dialog, globalShortcut, ipcMain, Menu, nativeImage, safeStorage, screen, session, shell, Tray } from 'electron';
 import { dirname, join, resolve } from 'node:path';
 import { closeSync, fsyncSync, openSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
-import { readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
+import { appendFile, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import { Store } from './store.cjs';
 import { Credentials } from './providers.cjs';
 import { Service } from './service.cjs';
+import { SnapshotDelivery } from './snapshots.cjs';
 import { saveWorkspaceFile, workspacePath } from './files.cjs';
 import { forgetConversation, forgetDiscussion } from '../shared/discussions.js';
 import { currentSystemDiscussion, discussionDirectory, discussionTitle } from '../shared/system-discussions.js';
@@ -46,21 +47,47 @@ let panelId: string | undefined;
 let currentSelection: SystemSelection | undefined;
 const openingSelections = new Map<string, Promise<Conversation>>();
 const trustedWindows = new Set<BrowserWindow>();
+const snapshotDeliveries = new Map<BrowserWindow, SnapshotDelivery>();
 
 function trusted(event: Electron.IpcMainEvent | Electron.IpcMainInvokeEvent) {
   return [...trustedWindows].some(view => !view.isDestroyed() && event.sender === view.webContents && event.senderFrame === view.webContents.mainFrame);
 }
 function broadcast(event: DesktopEvent) {
-  for (const view of trustedWindows) if (!view.isDestroyed()) view.webContents.send('aside:event', event);
+  if (event.type === 'snapshot') {
+    for (const delivery of snapshotDeliveries.values()) delivery.request();
+    return;
+  }
+  for (const view of trustedWindows) if (!view.isDestroyed()) {
+    if (event.type === 'system-status' && (!view.isVisible() || view.isMinimized())) continue;
+    view.webContents.send('aside:event', event);
+  }
 }
 function loadSurface(view: BrowserWindow, surface: string) {
   if (process.env.ASIDE_DEV_URL) void view.loadURL(`${process.env.ASIDE_DEV_URL}/?surface=${surface}`);
   else void view.loadFile(join(__dirname, '../../dist/index.html'), { query: { surface } });
 }
-function secureWindow(view: BrowserWindow) {
+function secureWindow(view: BrowserWindow, persistent = true) {
   trustedWindows.add(view);
+  // Screenshot editors use their own snapshot API.
+  const delivery = persistent ? new SnapshotDelivery(() => service.rendererSnapshot(),
+    snapshot => view.webContents.send('aside:event', { type: 'snapshot', snapshot }),
+    () => !view.isDestroyed() && view.isVisible() && !view.isMinimized()) : undefined;
+  if (delivery) {
+    snapshotDeliveries.set(view, delivery);
+    const visibility = () => delivery.setVisible(view.isVisible() && !view.isMinimized());
+    view.on('show', visibility);
+    view.on('hide', visibility);
+    view.on('minimize', visibility);
+    view.on('restore', visibility);
+    visibility();
+    view.webContents.on('did-start-navigation', (_event, _url, inPlace, mainFrame) => {
+      if (mainFrame && !inPlace) delivery.reset();
+    });
+  }
+  let recoveryAttempted = false;
   view.on('closed', () => {
     trustedWindows.delete(view);
+    snapshotDeliveries.delete(view);
     if (shortcutRecorder?.isDestroyed()) shortcutRecorder = undefined;
   });
   view.webContents.setWindowOpenHandler(({ url }) => { external(url).catch(() => {}); return { action: 'deny' }; });
@@ -68,8 +95,32 @@ function secureWindow(view: BrowserWindow) {
     if (url === view.webContents.getURL()) return;
     event.preventDefault(); external(url).catch(() => {});
   });
+  view.webContents.on('render-process-gone', (_event, details) => {
+    delivery?.reset();
+    if (closing || details.reason === 'clean-exit') return;
+    void appendFile(join(app.getPath('userData'), 'renderer-crashes.log'),
+      `${JSON.stringify({ time: new Date().toISOString(), url: view.webContents.getURL(), ...details })}\n`)
+      .catch(error => console.error('Aside 无法保存界面崩溃日志', error));
+    if (!persistent || view.isDestroyed()) return;
+    if (!recoveryAttempted) {
+      recoveryAttempted = true;
+      view.webContents.reload();
+      return;
+    }
+    // A second crash needs an explicit retry so a broken page cannot reload forever.
+    void dialog.showMessageBox(view, {
+      type: 'error', title: 'Aside 界面异常',
+      message: '界面进程再次退出，自动恢复未能解决问题。',
+      detail: '已保存的讨论仍然保留，可以重新加载界面。',
+      buttons: ['重新加载', '关闭窗口'], defaultId: 0, cancelId: 1
+    }).then(({ response }) => {
+      if (closing || view.isDestroyed()) return;
+      if (response === 0) view.webContents.reload();
+      else view.close();
+    }).catch(error => console.error('Aside 无法显示界面恢复提示', error));
+  });
   view.webContents.on('did-finish-load', () => {
-    view.webContents.send('aside:event', { type: 'snapshot', snapshot: service.snapshot() });
+    delivery?.setReady();
     const errors = Object.values(shortcuts.status.errors);
     if (errors.length) view.webContents.send('aside:event', { type: 'notice', text: errors.join('；') });
     if (view === panel && panelId) view.webContents.send('aside:event', { type: 'system-discussion', id: panelId });
@@ -172,7 +223,7 @@ function captureScreenshot(discussionId = currentSystemDiscussion(service.store.
       draftSession.views.set(view, draft);
       view.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
       view.setAlwaysOnTop(true, 'screen-saver');
-      secureWindow(view);
+      secureWindow(view, false);
       view.on('closed', end);
       view.webContents.on('render-process-gone', end);
       view.webContents.once('did-fail-load', end);
@@ -272,7 +323,7 @@ function discussSelection(input: { selectionId: string; discussionId?: string })
 function updateSelection(selection?: SystemSelection) {
   if (selection?.id !== currentSelection?.id) bubble?.hide();
   currentSelection = selection;
-  service.publish();
+  broadcast({ type: 'system-status', system: system.status });
 }
 function showSelectionChoice(selection: SystemSelection) {
   if (!system.status.enabled) return;
@@ -335,6 +386,16 @@ async function external(url: string) {
 }
 
 function registerIPC() {
+  ipcMain.on('aside:state-request', event => {
+    if (!trusted(event)) return;
+    const view = BrowserWindow.fromWebContents(event.sender);
+    if (view) snapshotDeliveries.get(view)?.request();
+  });
+  ipcMain.on('aside:snapshotAck', (event, id: unknown) => {
+    if (!trusted(event) || typeof id !== 'number') return;
+    const view = BrowserWindow.fromWebContents(event.sender);
+    if (view) snapshotDeliveries.get(view)?.acknowledge(id);
+  });
   ipcMain.handle('aside:screenshotSnapshot', event => {
     const { active, draft } = screenshotEditor(event);
     return { ...draft.snapshot, discussion: active.discussion };
@@ -365,7 +426,8 @@ function registerIPC() {
     } catch (error: any) { event.returnValue = { error: error.message }; }
   });
   const methods: Record<string, (input: any) => any> = {
-    snapshot: () => service.snapshot(),
+    snapshot: () => service.rendererSnapshot(),
+    toolOutputs: ids => service.toolOutputs(ids),
     connect: path => service.connect(path),
     configureProvider: input => service.configureProvider(input),
     testProvider: () => service.testProvider(),
@@ -575,7 +637,7 @@ app.whenReady().then(async () => {
   await service.initialize();
   service.on('event', broadcast);
   system.on('selection', updateSelection);
-  system.on('status', () => service.publish());
+  system.on('status', () => broadcast({ type: 'system-status', system: system.status }));
   // Start the native activation tracker before the floating panel takes focus.
   if (process.platform === 'darwin') await enableSystem(true);
   service.on('open-url', url => external(url).catch(() => {}));

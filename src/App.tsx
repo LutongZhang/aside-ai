@@ -94,6 +94,7 @@ export function App() {
 
   useEffect(() => {
     if (!api) return;
+    let initialized = false;
     const unsubscribe = api.subscribe(event => {
       if (event.type === 'snapshot') {
         const stamp = event.snapshot.state.conversations.filter(item => item.kind === 'main')
@@ -104,20 +105,21 @@ export function App() {
           revisionStamp.current = stamp;
         }
         setSnapshot(event.snapshot);
-        if (event.snapshot.terminal) { setTerminal(event.snapshot.terminal.output); setTerminalRunning(event.snapshot.terminal.running); }
+        if (event.snapshot.terminal) {
+          setTerminal(event.snapshot.terminal.output); setTerminalRunning(event.snapshot.terminal.running);
+          if (!initialized && event.snapshot.terminal.running) setTerminalOpen(true);
+        }
+        initialized = true;
       }
+      if (event.type === 'system-status') setSnapshot(previous => ({ ...previous, system: event.system }));
       if (event.type === 'notice') setNotice(event.text);
       if (event.type === 'terminal') { setTerminal(previous => (previous + event.text).slice(-500000)); setTerminalRunning(event.running); }
     });
-    api.snapshot().then(value => {
-      setSnapshot(value);
-      if (value.terminal) {
-        setTerminal(value.terminal.output); setTerminalRunning(value.terminal.running);
-        if (value.terminal.running) setTerminalOpen(true);
-      }
-    }).catch(error => setNotice(error.message));
     return unsubscribe;
   }, []);
+  useLayoutEffect(() => {
+    if (snapshot.deliveryId !== undefined) api?.snapshotAck(snapshot.deliveryId);
+  }, [snapshot.deliveryId]);
   useEffect(() => { uiRef.current = ui; saveUI({ ...ui, positions: positions.current }); }, [ui]);
   useEffect(() => { if (notice) { const timer = setTimeout(() => setNotice(''), 6500); return () => clearTimeout(timer); } }, [notice]);
   useEffect(() => { if (highlightAnswer) { const timer = setTimeout(() => setHighlightAnswer(''), 2200); return () => clearTimeout(timer); } }, [highlightAnswer]);

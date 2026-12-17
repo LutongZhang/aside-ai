@@ -152,13 +152,16 @@ export function SystemAssistant() {
     };
     const off = api.subscribe(event => {
       if (event.type === 'snapshot') receive(event.snapshot);
+      if (event.type === 'system-status') setSnapshot(previous => previous && { ...previous, system: event.system });
       if (event.type === 'system-discussion') { setSelected(event.id); composer.current?.focus(); }
       if (event.type === 'notice') setNotice(event.text);
       if (event.type === 'shortcut-settings') setSettings(true);
     });
-    void api.snapshot().then(receive);
     return off;
   }, []);
+  useLayoutEffect(() => {
+    if (snapshot?.deliveryId !== undefined) api?.snapshotAck(snapshot.deliveryId);
+  }, [snapshot?.deliveryId]);
   useLayoutEffect(() => {
     const id = conversation?.id, view = reader.current;
     if (!id || !view) return;
@@ -304,9 +307,14 @@ export function SystemBubble() {
   const [error, setError] = useState('');
   useEffect(() => {
     if (!api) return;
-    void api.snapshot().then(setSnapshot);
-    return api.subscribe(event => { if (event.type === 'snapshot') setSnapshot(event.snapshot); });
+    return api.subscribe(event => {
+      if (event.type === 'snapshot') setSnapshot(event.snapshot);
+      if (event.type === 'system-status') setSnapshot(previous => previous && { ...previous, system: event.system });
+    });
   }, []);
+  useLayoutEffect(() => {
+    if (snapshot?.deliveryId !== undefined) api?.snapshotAck(snapshot.deliveryId);
+  }, [snapshot?.deliveryId]);
   const current = snapshot && currentSystemDiscussion(snapshot.state);
   useEffect(() => { setError(''); }, [snapshot?.system?.selection?.id]);
   const open = async (discussionId?: string) => {
