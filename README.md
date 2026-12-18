@@ -14,6 +14,10 @@ Aside 通过 stdin/stdout JSON-RPC 连接本机 `codex app-server`，复用 Code
 
 ![长回答旁追问与改写](docs/demos/paragraph-discussion.gif)
 
+在网页中选中一段文字，按 `⌘⇧Enter`，选择「新讨论」，再输入自己的问题。AI 结合网页正文，围绕选区回答。以下演示在 Chrome 的 MDN 页面上选中 CSS 盒模型说明，提问各层的含义与宽度计算。
+
+![在网页选区旁提问](docs/demos/webpage-question.gif)
+
 在 Office 中选中内容，按 `⌘⇧Enter`，选择继续或新建讨论，再输入要求。AI 使用整份文件的上下文，直接修改原文件。以下演示更新 Excel 数据、公式和原生图表。
 
 助手打开后，网页和 Office 的稳定选区会自动更新「待发送引用」，点击助手输入问题会保留最后一次有效选区。发送时固定本轮引用；运行中选区变化只用于下一轮，追加指令仍使用本轮引用。跟随不会自动提问；截图和红框保持固定，需主动重新截图。

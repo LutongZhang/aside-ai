@@ -18,6 +18,7 @@ export function ScreenshotEditor() {
   const drag = useRef<{ x: number; y: number; pointer: number; mode: 'select' | 'focus' }>();
   const box = useRef<ScreenshotFocus>();
   const locked = useRef(false);
+  const composing = useRef(false);
   useEffect(() => {
     let live = true;
     window.aside!.screenshotSnapshot().then(value => {
@@ -38,6 +39,8 @@ export function ScreenshotEditor() {
   };
   useEffect(() => {
     const key = (event: KeyboardEvent) => {
+      // macOS can end composition before the confirming keydown; that key still has code 229.
+      if (composing.current || event.isComposing || event.keyCode === 229) return;
       if (event.key === 'Escape') { event.preventDefault(); void cancel(); }
       if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) { event.preventDefault(); void submit(); }
     };
@@ -133,7 +136,9 @@ export function ScreenshotEditor() {
       </div>
       <div className="capture-discussion"><DiscussionChoice discussion={snapshot?.discussion} focusKey={snapshot?.id}
         disabled={busy} selected={{ id: discussionId }} onChoose={setDiscussionId} /></div>
-      <textarea rows={2} disabled={busy} aria-label="截图问题" placeholder="可以附一句问题；留空则到助手里再问" value={question} onChange={event => setQuestion(event.target.value)} />
+      <textarea rows={2} disabled={busy} aria-label="截图问题" placeholder="可以附一句问题；留空则到助手里再问" value={question}
+        onCompositionStart={() => { composing.current = true; }} onCompositionEnd={() => { composing.current = false; }}
+        onChange={event => setQuestion(event.target.value)} />
       <div className="capture-caption">{focus.length ? `${focus.length} 个重点 · ` : ''}{mode === 'focus' ? '在截图内拖动红框标出重点' : '点击「红框」标重点，或直接发送'}<span>⌘ Enter 发送</span></div>
       {error && <p className="capture-error" role="alert">{error} · 可重试发送</p>}
     </div>}

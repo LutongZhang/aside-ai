@@ -232,7 +232,8 @@ function captureScreenshot(discussionId = currentSystemDiscussion(service.store.
       });
       draftSession.views.set(view, draft);
       view.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
-      view.setAlwaysOnTop(true, 'screen-saver');
+      // Stay above app windows while allowing macOS input-method candidates above the editor.
+      view.setAlwaysOnTop(true, 'floating');
       secureWindow(view, false);
       view.on('closed', end);
       view.webContents.on('render-process-gone', end);
